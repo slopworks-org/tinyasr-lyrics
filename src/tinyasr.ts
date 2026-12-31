@@ -1,4 +1,8 @@
-import { alignLyricsToAsr, type AlignmentResult } from "./align";
+import {
+  alignLyricsToAsr,
+  cleanLyricsLine,
+  type AlignmentResult,
+} from "./align";
 import {
   formatAsrDownloading,
   formatAsrPass1Progress,
@@ -24,10 +28,6 @@ const ASR_PACK_URL = resolveAssetUrl("models/tinyasr_en_ru_uk.pack.gz");
 const ASR_PACK_MB = 20.29;
 const VAD_URL = resolveAssetUrl("models/always_vad.onnx.gz");
 const CACHE_NAME = "tinyasr-ultra-v2";
-
-const SECTION_HEADER_RE = /^\s*[[(][^\]()]{1,40}[\])]\s*$/;
-const LRC_TAG_RE =
-  /\[(?:\d{1,2}:\d{2}(?:[.:]\d{1,3})?|[a-z]{2}:[^\]]*)\]|<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/gi;
 
 interface SimpleWord {
   text: string;
@@ -375,8 +375,8 @@ function findLastLineIdxBefore(
 function extractPlainLyricsLines(rawLyrics: string): string[] {
   const out: string[] = [];
   for (const rawLine of rawLyrics.replace(/\r\n?/g, "\n").split("\n")) {
-    const stripped = rawLine.replace(LRC_TAG_RE, " ").trim();
-    if (!stripped || SECTION_HEADER_RE.test(stripped)) continue;
+    const stripped = cleanLyricsLine(rawLine);
+    if (!stripped) continue;
     out.push(stripped);
   }
   return out;

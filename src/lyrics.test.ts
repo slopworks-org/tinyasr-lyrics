@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { alignLyricsToAsr, phoneticKey } from "./align";
+import { alignLyricsToAsr, cleanLyricsLine, phoneticKey } from "./align";
 import {
   buildLyricLines,
   exportLrc,
@@ -53,5 +53,27 @@ describe("lyrics alignment", () => {
     expect(res.lines).toHaveLength(2);
     expect(res.matchRate).toBeGreaterThan(0.8);
     expect(res.lines[0]?.start).toBeCloseTo(4.4, 1);
+  });
+
+  test("strips bracket metadata and short ad-libs while preserving long sung parentheticals", () => {
+    expect(cleanLyricsLine("[Припев]")).toBe("");
+    expect(
+      cleanLyricsLine("Ой, да в пизду (Е) — не пересобрать уже [x2]"),
+    ).toBe("Ой, да в пизду — не пересобрать уже");
+    expect(cleanLyricsLine("Похоронный марш (Пау), кроличья нора (Р-ра)")).toBe(
+      "Похоронный марш, кроличья нора",
+    );
+    expect(
+      cleanLyricsLine(
+        "(And you know) you know I think about it now and then (uh-huh)",
+      ),
+    ).toBe("(And you know) you know I think about it now and then");
+    expect(
+      cleanLyricsLine(
+        "Если IKEA уйдёт, то наш дом (Всем нашим, всем нашим, всем городам)",
+      ),
+    ).toBe(
+      "Если IKEA уйдёт, то наш дом (Всем нашим, всем нашим, всем городам)",
+    );
   });
 });

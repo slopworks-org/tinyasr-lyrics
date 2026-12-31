@@ -146,6 +146,28 @@ function keySimilarity(ka: string, kb: string): number {
 const SECTION_HEADER_RE = /^\s*[[(][^\]()]{1,40}[\])]\s*$/;
 const LRC_TAG_RE =
   /\[(?:\d{1,2}:\d{2}(?:[.:]\d{1,3})?|[a-z]{2}:[^\]]*)\]|<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>/gi;
+const BRACKET_META_RE = /\[[^\]]*\]/g;
+const PAREN_RE = /\(([^)]*)\)/g;
+
+/**
+ * Strips LRC timestamps, bracketed stage/section directions (`[...]`), and
+ * short inline background ad-libs in parentheses (`<= 2` words and `<= 16` chars,
+ * e.g. `(Е)`, `(Пау)`, `(Uh-huh)`), while preserving longer sung parentheticals.
+ */
+export function cleanLyricsLine(rawLine: string): string {
+  const noTags = rawLine.replace(LRC_TAG_RE, " ").trim();
+  if (!noTags || SECTION_HEADER_RE.test(noTags)) return "";
+  return noTags
+    .replace(BRACKET_META_RE, " ")
+    .replace(PAREN_RE, (full, inner: string) => {
+      const trimmed = inner.trim();
+      const words = trimmed.split(/\s+/).filter(Boolean);
+      return trimmed.length <= 16 && words.length <= 2 ? " " : full;
+    })
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
 
 function parseUserLyrics(rawText: string): ParsedUserWord[] {
   const rawLines = rawText.replace(/\r\n?/g, "\n").split("\n");
@@ -153,9 +175,8 @@ function parseUserLyrics(rawText: string): ParsedUserWord[] {
   let lineIndex = 0;
 
   for (const rawLine of rawLines) {
-    const stripped = rawLine.replace(LRC_TAG_RE, " ").trim();
+    const stripped = cleanLyricsLine(rawLine);
     if (!stripped) continue;
-    if (SECTION_HEADER_RE.test(stripped)) continue;
 
     const tokens = stripped.split(/\s+/).filter(Boolean);
     let addedInLine = false;
