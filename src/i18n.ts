@@ -42,6 +42,8 @@ const EN = {
   sourceAsr: "TinyASR",
   autoscrollLabel: "Auto-scroll",
   lyricsEmptyInitial: "Lyrics will appear after recognition.",
+  footerNote:
+    "Runs in your browser on WebGPU and WebAssembly. Audio never leaves your device.",
 
   // Dynamic messages
   lyricsStreaming: "Recognizing vocals…",
@@ -113,6 +115,8 @@ const RU: Record<MessageKey, string> = {
   sourceAsr: "TinyASR",
   autoscrollLabel: "Автопрокрутка",
   lyricsEmptyInitial: "Текст появится после распознавания.",
+  footerNote:
+    "Работает локально в браузере через WebGPU и WebAssembly — аудиофайлы не отправляются на сервер.",
 
   lyricsStreaming: "Распознаём вокал…",
   lyricsNotFound: "Слова не найдены. Попробуйте выбрать язык вручную.",

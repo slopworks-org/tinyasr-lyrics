@@ -1,0 +1,23 @@
+# TinyASR Lyrics
+
+> Browser LRC and SRT generator for line- and word-level synced lyrics. Runs
+> client-side on WebGPU and WebAssembly with no backend and no audio uploads.
+
+- Live app: <https://lyrics.slopworks.org/>
+- Source code: <https://github.com/slopworks-org/tinyasr-lyrics>
+- License: AGPL-3.0-or-later
+
+## How it works
+
+1. **Vocal separation:** quantized `UVR-MDX-NET-Voc_FT` (4.3 MB) runs in a Web
+   Worker on custom WebGPU WGSL shaders, with a band-pass fallback when WebGPU
+   is unavailable.
+2. **Speech recognition & alignment:** multilingual TinyASR (20.3 MB, English /
+   Russian / Ukrainian) runs in single-threaded WebAssembly SIMD, with a second
+   lyrics-guided alignment pass when text is provided.
+3. **LRCLIB lookup:** reads ID3v2/v1, MP4/M4A, FLAC, and OGG tags or filename +
+   duration to fetch plain lyrics from LRCLIB in the browser, alongside manual
+   search, pasted or uploaded lyrics, and raw transcription.
+4. **Playback & export:** previews against the original track with a word-level
+   cursor and timing offset slider, exporting standard `.lrc`, word-timed
+   enhanced `.lrc`, or `.srt` subtitles.
