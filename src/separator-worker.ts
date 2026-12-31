@@ -1,10 +1,10 @@
 /**
- * Dedicated Module Web Worker for UVR-MDX-NET-Voc_FT Vocal Separation.
+ * Dedicated Module Web Worker for UVR-MDX-NET Vocal Separation.
  *
  * Runs 100% off the main UI thread:
- * - Cached `.umdx.gz` fetch + gzip decompression + SVD/codebook weight unpacking
+ * - Cached `.umdx.gz` fetch + gzip decompression + codebook weight unpacking
  * - `UmdxWebGpuRunner` (cost-balanced chunked WebGPU dispatches + compositor yields)
- * - `PffftSTFT` (NEON/SIMD WASM FFT forward/inverse) + streaming zero-waste overlap-add
+ * - `PffftSTFT` (NEON/SIMD WASM FFT forward/inverse) + zero-edge Tukey COLA overlap-add
  * - Zero-copy Transferable `Float32Array` stereo I/O (no WAV encode/decode, no DOM/AudioContext)
  */
 
@@ -26,17 +26,18 @@ import {
 
 const UMDX_CACHE = "umdx-models-v2";
 
-const VOC_FT_CFG: UmdxConfig = {
-  dimF: 3072,
+const MDX1_9703_CFG: UmdxConfig = {
+  dimF: 2048,
   dimT: 256,
-  baseCh: 48,
+  baseCh: 32,
   numStages: 5,
   tdfBottleneckDiv: 8,
 };
 
-const N_FFT = 7680;
+const N_FFT = 6144;
 const HOP_LENGTH = 1024;
 const SEGMENT_SIZE = 256;
+const TUKEY_FADE = 8192;
 const NORM_THRESHOLD = 0.9;
 const AMP_THRESHOLD = 0.6;
 
@@ -179,6 +180,23 @@ function gainForNormalize(
   return 1;
 }
 
+function tukeyColaWindowCpu(
+  chunkSize: number,
+  trim: number,
+  fade: number,
+): Float32Array {
+  const w = new Float32Array(chunkSize);
+  for (let i = 0; i < fade; i++) {
+    const ramp = 0.5 * (1 - Math.cos((Math.PI * i) / fade));
+    w[trim + i] = ramp;
+    w[chunkSize - trim - fade + i] = 1 - ramp;
+  }
+  for (let i = trim + fade; i < chunkSize - trim - fade; i++) {
+    w[i] = 1;
+  }
+  return w;
+}
+
 function hannWindowCpu(n: number): Float32Array {
   const isEven = 1 - (n % 2);
   const w = new Float32Array(n);
@@ -257,12 +275,12 @@ async function ensureEngine(req: SeparatorWorkerRequest): Promise<{
   });
 
   const tensors = await unpackUmdxTensors(compressed);
-  const gpuWeights = buildFoldedGpuWeights(tensors, VOC_FT_CFG);
+  const gpuWeights = buildFoldedGpuWeights(tensors, MDX1_9703_CFG);
 
   let runner: UmdxWebGpuRunner;
   try {
     runner = await UmdxWebGpuRunner.create(
-      VOC_FT_CFG,
+      MDX1_9703_CFG,
       gpuWeights,
       req.runnerOptions,
     );
@@ -273,7 +291,7 @@ async function ensureEngine(req: SeparatorWorkerRequest): Promise<{
   }
 
   if (!cachedStft) {
-    const stft = new PffftSTFT(N_FFT, HOP_LENGTH, VOC_FT_CFG.dimF);
+    const stft = new PffftSTFT(N_FFT, HOP_LENGTH, MDX1_9703_CFG.dimF);
     await stft.init();
     cachedStft = stft;
   }
@@ -296,6 +314,7 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
   const { runner, stft } = await ensureEngine(req);
   const { left, right, sampleRate } = req;
   const numSamples = left.length;
+  const useTukey = req.overlap === undefined;
   const overlap = req.overlap ?? 0.25;
 
   // 1. Pre-demix peak normalization in-place (replicates MDXSeparator.separate)
@@ -306,27 +325,45 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
     gainForNormalize(mixPeak, NORM_THRESHOLD, AMP_THRESHOLD),
   );
 
-  // 2. Chunk geometry (matches MDXSeparator.initializeModelSettings + demix exactly)
-  const trim = N_FFT >> 1; // 3840
+  // 2. Chunk geometry:
+  // Default mode uses a zero-edge Tukey COLA window (zero over the outer STFT `trim` samples,
+  // smooth raised-cosine crossfade over `TUKEY_FADE`, flat 1.0 interior -> ~5.5% overlap,
+  // 20% fewer chunks with zero STFT edge contamination).
+  const trim = N_FFT >> 1; // 3072
   const chunkSize = HOP_LENGTH * (SEGMENT_SIZE - 1); // 261,120
-  const genSize = chunkSize - 2 * trim; // 253,440
-  const padEnd = genSize + trim - (numSamples % genSize);
-  const paddedLen = trim + numSamples + padEnd;
-  const step = Math.floor((1 - overlap) * chunkSize);
-  const effectiveLen = paddedLen - chunkSize;
+  let padL: number;
+  let paddedLen: number;
   const starts: number[] = [];
-  for (let s = 0; s <= effectiveLen && s < paddedLen; s += step) {
-    if (Math.min(s + chunkSize, paddedLen) - s < N_FFT) break;
-    starts.push(s);
-  }
-  const minRequiredEnd = Math.min(paddedLen, trim * 2 + numSamples);
-  if (
-    effectiveLen >= 0 &&
-    (starts.length === 0 ||
-      (starts[starts.length - 1] + chunkSize < minRequiredEnd &&
-        starts[starts.length - 1] < effectiveLen))
-  ) {
-    starts.push(effectiveLen);
+
+  if (useTukey) {
+    padL = trim + TUKEY_FADE;
+    const step = chunkSize - 2 * trim - TUKEY_FADE;
+    paddedLen = padL + numSamples + trim + TUKEY_FADE + chunkSize;
+    const endNeed = padL + numSamples;
+    for (let s = 0; ; s += step) {
+      starts.push(s);
+      if (s + chunkSize - trim - TUKEY_FADE >= endNeed) break;
+    }
+  } else {
+    padL = trim;
+    const genSize = chunkSize - 2 * trim;
+    const padEnd = genSize + trim - (numSamples % genSize);
+    paddedLen = trim + numSamples + padEnd;
+    const step = Math.floor((1 - overlap) * chunkSize);
+    const effectiveLen = paddedLen - chunkSize;
+    for (let s = 0; s <= effectiveLen && s < paddedLen; s += step) {
+      if (Math.min(s + chunkSize, paddedLen) - s < N_FFT) break;
+      starts.push(s);
+    }
+    const minRequiredEnd = Math.min(paddedLen, trim * 2 + numSamples);
+    if (
+      effectiveLen >= 0 &&
+      (starts.length === 0 ||
+        (starts[starts.length - 1] + chunkSize < minRequiredEnd &&
+          starts[starts.length - 1] < effectiveLen))
+    ) {
+      starts.push(effectiveLen);
+    }
   }
   const totalChunks = starts.length;
 
@@ -334,8 +371,12 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
   const accR = new Float32Array(paddedLen);
   const winSum = new Float32Array(paddedLen);
   const chunkIn = new Float32Array(2 * chunkSize);
+  const tukeyWin = useTukey
+    ? tukeyColaWindowCpu(chunkSize, trim, TUKEY_FADE)
+    : null;
   const winCache = new Map<number, Float32Array>();
   const getWindow = (len: number): Float32Array => {
+    if (tukeyWin && len === chunkSize) return tukeyWin;
     let w = winCache.get(len);
     if (!w) {
       w = overlap === 0 ? new Float32Array(len).fill(1) : hannWindowCpu(len);
@@ -352,11 +393,11 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
     actualChunkSize: number,
   ): Float32Array => {
     chunkIn.fill(0);
-    const lo = Math.max(start, trim);
-    const hi = Math.min(start + actualChunkSize, trim + numSamples);
+    const lo = Math.max(start, padL);
+    const hi = Math.min(start + actualChunkSize, padL + numSamples);
     if (hi > lo) {
-      const srcStart = lo - trim;
-      const srcEnd = hi - trim;
+      const srcStart = lo - padL;
+      const srcEnd = hi - padL;
       const dstOff = lo - start;
       chunkIn.set(left.subarray(srcStart, srcEnd), dstOff);
       chunkIn.set(right.subarray(srcStart, srcEnd), chunkSize + dstOff);
@@ -373,6 +414,7 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
     const win = getWindow(actualChunkSize);
     for (let i = 0; i < actualChunkSize; i++) {
       const wi = win[i];
+      if (wi === 0) continue;
       accL[start + i] += wavOut[i] * wi;
       accR[start + i] += wavOut[chunkSize + i] * wi;
       winSum[start + i] += wi;
@@ -440,15 +482,15 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
 
   const demixMs = performance.now() - tDemix0;
 
-  // 3. Finalize valid [trim .. trim + numSamples), restore mixPeak, and output-normalize in-place
+  // 3. Finalize valid [padL .. padL + numSamples), restore mixPeak, and output-normalize in-place
   // Reuse transferred `left` & `right` buffers directly to save another 74 MB allocation!
   const outL = left;
   const outR = right;
   let outPeak = 0;
   for (let i = 0; i < numSamples; i++) {
-    const denom = winSum[trim + i] + 1e-8;
-    const vl = (accL[trim + i] / denom) * mixPeak;
-    const vr = (accR[trim + i] / denom) * mixPeak;
+    const denom = winSum[padL + i] + 1e-8;
+    const vl = (accL[padL + i] / denom) * mixPeak;
+    const vr = (accR[padL + i] / denom) * mixPeak;
     outL[i] = vl;
     outR[i] = vr;
     const al = Math.abs(vl);

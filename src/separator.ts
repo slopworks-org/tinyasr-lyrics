@@ -16,7 +16,6 @@ export { SeparationStage };
 
 const UMDX_CACHE = "umdx-models-v2";
 const TARGET_SAMPLE_RATE = 44100;
-export const DEFAULT_MDX_OVERLAP = 0.25;
 
 let sharedWorker: Worker | null = null;
 let workerUnavailable = false;
@@ -229,7 +228,7 @@ export async function separateAudioFile(
           left,
           right,
           sampleRate,
-          overlap: opts?.overlap ?? DEFAULT_MDX_OVERLAP,
+          ...(opts?.overlap !== undefined ? { overlap: opts.overlap } : {}),
         };
         worker.postMessage(req, [left.buffer, right.buffer]);
       },

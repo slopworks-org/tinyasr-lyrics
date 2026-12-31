@@ -4,11 +4,11 @@ Browser LRC generator for line- and word-level lyrics sync: **[lyrics.slopworks.
 
 Drop an audio file (MP3, M4A, FLAC, WAV, OGG) and get standard `.lrc`, word-timed enhanced `.lrc`, or `.srt` subtitles right on your device, with no backend and no audio uploads. It reads embedded tags or the filename and track length to look up plain lyrics on [LRCLIB](https://lrclib.net); you can also search LRCLIB, paste or load your own text, or transcribe straight from the vocals.
 
-Everything runs client-side in Web Workers. Custom WebGPU WGSL shaders handle vocal separation with a quantized 4.3 MB `UVR-MDX-NET-Voc_FT` model (falling back to a band-pass filter without WebGPU), while TinyASR (20.3 MB) runs speech recognition in WebAssembly SIMD to timestamp every word in English, Russian, or Ukrainian. When lyrics are provided, a second pass aligns them directly to the vocals. Play the track back with a live word cursor, nudge the timing offset if needed, and export.
+Everything runs client-side in Web Workers. Custom WebGPU WGSL shaders handle vocal separation with a quantized 5.0 MB `UVR_MDXNET_1_9703` model (falling back to a band-pass filter without WebGPU), while TinyASR (20.3 MB) runs speech recognition in WebAssembly SIMD to timestamp every word in English, Russian, or Ukrainian. When lyrics are provided, a second pass aligns them directly to the vocals. Play the track back with a live word cursor, nudge the timing offset if needed, and export.
 
 ## Development
 
-Needs [Bun](https://bun.sh) 1.5+. Model weights and WASM binaries (~26 MB) live in the [`models-v1`](https://github.com/slopworks-org/tinyasr-lyrics/releases/tag/models-v1) release rather than Git; `bun run dev` fetches and verifies them on first run.
+Needs [Bun](https://bun.sh) 1.5+. Model weights and WASM binaries (~27 MB) live in the [`models-v1`](https://github.com/slopworks-org/tinyasr-lyrics/releases/tag/models-v1) release rather than Git; `bun run dev` fetches and verifies them on first run.
 
 ```bash
 bun install
