@@ -347,10 +347,10 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
   const tDemix0 = performance.now();
   let doneChunks = 0;
 
-  for (const start of starts) {
-    const end = Math.min(start + chunkSize, paddedLen);
-    const actualChunkSize = end - start;
-
+  const prepareSpecIn = (
+    start: number,
+    actualChunkSize: number,
+  ): Float32Array => {
     chunkIn.fill(0);
     const lo = Math.max(start, trim);
     const hi = Math.min(start + actualChunkSize, trim + numSamples);
@@ -361,11 +361,15 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
       chunkIn.set(left.subarray(srcStart, srcEnd), dstOff);
       chunkIn.set(right.subarray(srcStart, srcEnd), chunkSize + dstOff);
     }
+    return stft.forward(chunkIn, 1, chunkSize);
+  };
 
-    const specIn = stft.forward(chunkIn, 1, chunkSize);
-    const specOut = await runner.runChunk(specIn);
+  const applySpecOut = (
+    specOut: Float32Array,
+    start: number,
+    actualChunkSize: number,
+  ): void => {
     const wavOut = stft.inverse(specOut, 1);
-
     const win = getWindow(actualChunkSize);
     for (let i = 0; i < actualChunkSize; i++) {
       const wi = win[i];
@@ -386,6 +390,52 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
       totalChunks,
       message: formatSepDemixing(pct, doneChunks, totalChunks, req.locale),
     });
+  };
+
+  // Pipeline CPU STFT forward(i+1) & inverse(i-1)+OLA concurrently with GPU chunk i.
+  // `runner.runChunk()` uploads `specIn` synchronously before its first `await`.
+  let nextSpecIn: Float32Array | null =
+    totalChunks > 0
+      ? prepareSpecIn(
+          starts[0],
+          Math.min(starts[0] + chunkSize, paddedLen) - starts[0],
+        )
+      : null;
+  let prevResult: {
+    specOut: Float32Array;
+    start: number;
+    actualChunkSize: number;
+  } | null = null;
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    const start = starts[idx];
+    const actualChunkSize = Math.min(start + chunkSize, paddedLen) - start;
+    const gpuPromise = runner.runChunk(nextSpecIn!);
+    nextSpecIn = null;
+
+    if (prevResult) {
+      applySpecOut(
+        prevResult.specOut,
+        prevResult.start,
+        prevResult.actualChunkSize,
+      );
+      prevResult = null;
+    }
+    if (idx + 1 < totalChunks) {
+      const nextStart = starts[idx + 1];
+      const nextLen = Math.min(nextStart + chunkSize, paddedLen) - nextStart;
+      nextSpecIn = prepareSpecIn(nextStart, nextLen);
+    }
+
+    const specOut = await gpuPromise;
+    prevResult = { specOut, start, actualChunkSize };
+  }
+  if (prevResult) {
+    applySpecOut(
+      prevResult.specOut,
+      prevResult.start,
+      prevResult.actualChunkSize,
+    );
   }
 
   const demixMs = performance.now() - tDemix0;
