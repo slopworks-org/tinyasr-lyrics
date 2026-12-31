@@ -1,3 +1,4 @@
+import type { AlignmentResult } from "./align";
 import type { SeparationPresetId } from "./models-meta";
 
 export interface TimedWord {
@@ -35,5 +36,10 @@ export interface AsrResult {
   rtf: number;
   elapsedSec: number;
   threads: number;
+  backend?: "webgpu" | "wasm";
   vocalPcm16k?: Float32Array;
+  preAligned?: {
+    sourceText: string;
+    result: AlignmentResult;
+  };
 }

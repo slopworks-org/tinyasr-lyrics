@@ -45,6 +45,7 @@ const EN = {
 
   // Dynamic messages
   lyricsStreaming: "Recognizing vocals…",
+  lyricsAligning: "Aligning lyrics…",
   lyricsNotFound: "No words detected. Try choosing the language manually.",
   jumpToLineTitle: "Jump to line",
   untitledTrack: "Untitled",
@@ -61,6 +62,7 @@ const EN = {
   sepPreparingGraph: "Preparing WebGPU…",
   sepModelReady: "Model ready (WebGPU)",
   asrPreparing: "Preparing TinyASR…",
+  asrPreparingWebgpu: "Preparing TinyASR (WebGPU)…",
   asrLoadingWasm: "Loading TinyASR WASM…",
   asrUnpackingModel: "Unpacking TinyASR model…",
   asrPreparingAudio: "Preparing audio (16 kHz)…",
@@ -115,6 +117,7 @@ const RU: Record<MessageKey, string> = {
   lyricsEmptyInitial: "Текст появится после распознавания.",
 
   lyricsStreaming: "Распознаём вокал…",
+  lyricsAligning: "Синхронизируем текст…",
   lyricsNotFound: "Слова не найдены. Попробуйте выбрать язык вручную.",
   jumpToLineTitle: "Перейти к строке",
   untitledTrack: "Без названия",
@@ -131,6 +134,7 @@ const RU: Record<MessageKey, string> = {
   sepPreparingGraph: "Подготовка WebGPU…",
   sepModelReady: "Модель готова (WebGPU)",
   asrPreparing: "Подготовка TinyASR…",
+  asrPreparingWebgpu: "Подготовка TinyASR (WebGPU)…",
   asrLoadingWasm: "Загрузка TinyASR WASM…",
   asrUnpackingModel: "Распаковка модели TinyASR…",
   asrPreparingAudio: "Подготовка аудио (16 кГц)…",
@@ -330,4 +334,22 @@ export function formatAsrProgress(
   return locale === "ru"
     ? `Распознавание и тайминги… ${pct}%`
     : `Recognizing & timing… ${pct}%`;
+}
+
+export function formatAsrEncodingProgress(
+  pct: number,
+  locale: Locale = currentLocale,
+): string {
+  return locale === "ru"
+    ? `Анализ вокала (WebGPU)… ${pct}%`
+    : `Encoding vocals (WebGPU)… ${pct}%`;
+}
+
+export function formatAsrAligningProgress(
+  pct: number,
+  locale: Locale = currentLocale,
+): string {
+  return locale === "ru"
+    ? `Привязка текста (WebGPU)… ${pct}%`
+    : `Aligning lyrics (WebGPU)… ${pct}%`;
 }

@@ -1,4 +1,4 @@
-import { alignLyricsToAsr } from "./align";
+import { alignLyricsToAsr, type AlignmentResult } from "./align";
 import {
   formatAsrDownloading,
   formatAsrPass1Progress,
@@ -12,6 +12,10 @@ import {
 } from "./i18n";
 import { buildLyricLines, type RawTinyAsrWord } from "./lyrics";
 import { displayLangName, resolveAssetUrl } from "./models-meta";
+import type {
+  TinyAsrWorkerRequest,
+  TinyAsrWorkerResponse,
+} from "./tinyasr-worker";
 import type { AsrResult } from "./types";
 import { pickLangFromLyrics, restoreTZF3 } from "./tzf-unpack";
 
@@ -470,7 +474,114 @@ export async function renderTo16kMono(
 class TinyAsrEngine {
   private worker: Worker | null = null;
   private initPromise: Promise<void> | null = null;
+  private webgpuWorker: Worker | null = null;
+  private webgpuUnavailable = false;
   private reqSeq = 1;
+
+  private getOrCreateWebGpuWorker(): Worker | null {
+    if (
+      this.webgpuUnavailable ||
+      typeof Worker === "undefined" ||
+      typeof navigator === "undefined" ||
+      !("gpu" in navigator)
+    ) {
+      return null;
+    }
+    if (this.webgpuWorker) return this.webgpuWorker;
+    try {
+      const workerFile =
+        typeof TINYASR_WORKER_FILE === "string"
+          ? TINYASR_WORKER_FILE
+          : "tinyasr-worker.js";
+      this.webgpuWorker = new Worker(resolveAssetUrl(workerFile), {
+        type: "module",
+      });
+      return this.webgpuWorker;
+    } catch {
+      this.webgpuUnavailable = true;
+      return null;
+    }
+  }
+
+  private terminateWebGpuWorker(): void {
+    if (this.webgpuWorker) {
+      this.webgpuWorker.terminate();
+      this.webgpuWorker = null;
+    }
+  }
+
+  private runWebGpuWorker(
+    pcm: Float32Array,
+    durationSec: number,
+    langCode: "en" | "ru" | "uk",
+    plainLyrics: string,
+    onProgress: (
+      phase: "boot" | "lid" | "model" | "transcribe",
+      fraction: number,
+      message: string,
+    ) => void,
+  ): Promise<{
+    words: SimpleWord[];
+    preAligned?: AlignmentResult;
+    detectedLang: string;
+    rtf: number;
+  }> {
+    const worker = this.getOrCreateWebGpuWorker();
+    if (!worker) {
+      return Promise.reject(new Error("WebGPU TinyASR worker unavailable"));
+    }
+    const id = this.reqSeq++;
+    const locale = getLocale();
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
+      const onMessage = (ev: MessageEvent<TinyAsrWorkerResponse>) => {
+        const m = ev.data;
+        if (!m || m.id !== id) return;
+        if (m.type === "progress") {
+          onProgress(m.phase, m.fraction, m.message);
+        } else if (m.type === "done") {
+          cleanup();
+          resolve({
+            words: m.words,
+            ...(m.preAligned ? { preAligned: m.preAligned } : {}),
+            detectedLang: m.detectedLang,
+            rtf: m.rtf,
+          });
+        } else if (m.type === "error") {
+          cleanup();
+          if (m.webgpuUnavailable) {
+            this.webgpuUnavailable = true;
+            this.terminateWebGpuWorker();
+          }
+          reject(new Error(m.message));
+        }
+      };
+      const onError = (ev: ErrorEvent) => {
+        cleanup();
+        this.webgpuUnavailable = true;
+        this.terminateWebGpuWorker();
+        reject(new Error(ev.message || "TinyASR WebGPU worker error"));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      const copy = pcm.slice();
+      const req: TinyAsrWorkerRequest = {
+        type: "transcribe",
+        id,
+        locale,
+        packUrl: ASR_PACK_URL,
+        expectedMb: ASR_PACK_MB,
+        pcm: copy,
+        durationSec,
+        langCode,
+        ...(plainLyrics.length >= 12 ? { plainLyrics } : {}),
+      };
+      worker.postMessage(req, [copy.buffer]);
+    });
+  }
 
   async ensureBooted(
     onProgress?: (
@@ -607,17 +718,15 @@ class TinyAsrEngine {
     },
   ): Promise<AsrResult> {
     const t0 = performance.now();
-    await this.ensureBooted((phase, frac, msg) =>
-      callbacks.onProgress(phase, frac, msg),
-    );
-
-    const plainLines = callbacks.customLyrics
-      ? extractPlainLyricsLines(callbacks.customLyrics)
+    const rawCustomLyrics = (callbacks.customLyrics ?? "").trim();
+    const plainLines = rawCustomLyrics
+      ? extractPlainLyricsLines(rawCustomLyrics)
       : [];
+    const plainLyricsText = plainLines.join("\n");
     const globalContext = plainLines.join(" ").trim();
     const useContext = globalContext.length >= 12;
 
-    callbacks.onProgress("boot", 0.8, t("asrPreparingAudio"));
+    callbacks.onProgress("boot", 0.35, t("asrPreparingAudio"));
     // Full 120–8000 Hz + pre-emphasis 0.25 on separated vocals or lyrics-guided fallback;
     // narrow 180–4500 Hz band-pass on blind no-WebGPU fallback.
     const filterOpts =
@@ -629,8 +738,8 @@ class TinyAsrEngine {
     const locale = getLocale();
     let langCode: "ru" | "en" | "uk" = locale === "ru" ? "ru" : "en";
     if (languageChoice === "auto") {
-      const fromText = callbacks.customLyrics
-        ? pickLangFromLyrics(callbacks.customLyrics)
+      const fromText = rawCustomLyrics
+        ? pickLangFromLyrics(rawCustomLyrics)
         : null;
       langCode = fromText || (locale === "ru" ? "ru" : "en");
     } else if (
@@ -640,6 +749,60 @@ class TinyAsrEngine {
     ) {
       langCode = languageChoice;
     }
+
+    // Fast path: 100%-WebGPU Zipformer2 + GPU Greedy TDT + Batched GPU Forced Alignment
+    // (skips downloading ~560 KB WASM and VAD binaries completely)
+    if (
+      !callbacks.bandPassOnly &&
+      !this.webgpuUnavailable &&
+      typeof navigator !== "undefined" &&
+      "gpu" in navigator
+    ) {
+      try {
+        const gpuRes = await this.runWebGpuWorker(
+          pcm,
+          durationSec,
+          langCode,
+          useContext ? plainLyricsText : "",
+          callbacks.onProgress,
+        );
+        const { words, lines } = buildLyricLines(
+          simpleToRawWords(gpuRes.words),
+          durationSec,
+        );
+        return {
+          words,
+          lines,
+          detectedLang: gpuRes.detectedLang,
+          modelFile: "tinyasr_en_ru_uk.pack.gz",
+          rtf: gpuRes.rtf,
+          elapsedSec: (performance.now() - t0) / 1000,
+          threads: 1,
+          backend: "webgpu",
+          vocalPcm16k: pcm,
+          ...(gpuRes.preAligned
+            ? {
+                preAligned: {
+                  sourceText: rawCustomLyrics,
+                  result: gpuRes.preAligned,
+                },
+              }
+            : {}),
+        };
+      } catch (err) {
+        console.warn(
+          "WebGPU TinyASR failed, falling back to WASM:",
+          err instanceof Error ? err.message : err,
+        );
+        this.webgpuUnavailable = true;
+        this.terminateWebGpuWorker();
+      }
+    }
+
+    // Lazy WASM fallback (devices without WebGPU or if WebGPU init/dispatch fails)
+    await this.ensureBooted((phase, frac, msg) =>
+      callbacks.onProgress(phase, frac, msg),
+    );
 
     let finalRawWords: RawTinyAsrWord[];
     let detectedLang: string = langCode;
@@ -816,6 +979,7 @@ class TinyAsrEngine {
       rtf: totalRtf,
       elapsedSec: (performance.now() - t0) / 1000,
       threads: 1,
+      backend: "wasm",
       vocalPcm16k: pcm,
     };
   }

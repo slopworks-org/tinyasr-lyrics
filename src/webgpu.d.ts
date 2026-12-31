@@ -9,6 +9,7 @@ interface GPUBuffer {
 type GPUBufferUsageFlags = number;
 interface GPUShaderModule {}
 interface GPUBindGroupLayout {}
+interface GPUPipelineLayout {}
 interface GPUComputePipeline {
   getBindGroupLayout(index: number): GPUBindGroupLayout;
 }
@@ -50,8 +51,18 @@ interface GPUDevice {
     mappedAtCreation?: boolean;
   }): GPUBuffer;
   createShaderModule(descriptor: { code: string }): GPUShaderModule;
+  createBindGroupLayout(descriptor: {
+    entries: {
+      binding: number;
+      visibility: number;
+      buffer?: { type?: "uniform" | "storage" | "read-only-storage" };
+    }[];
+  }): GPUBindGroupLayout;
+  createPipelineLayout(descriptor: {
+    bindGroupLayouts: GPUBindGroupLayout[];
+  }): GPUPipelineLayout;
   createComputePipeline(descriptor: {
-    layout: "auto";
+    layout: "auto" | GPUPipelineLayout;
     compute: { module: GPUShaderModule; entryPoint: string };
   }): GPUComputePipeline;
   createBindGroup(descriptor: {
@@ -98,4 +109,8 @@ declare const GPUBufferUsage: {
 declare const GPUMapMode: {
   readonly READ: number;
 };
+declare const GPUShaderStage: {
+  readonly COMPUTE: number;
+};
 declare const SEPARATOR_WORKER_FILE: string | undefined;
+declare const TINYASR_WORKER_FILE: string | undefined;
