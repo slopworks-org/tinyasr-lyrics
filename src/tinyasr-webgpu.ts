@@ -1412,7 +1412,7 @@ struct GreedyParams {
   jdecScaleOff: u32,
   jdecBiasOff: u32,
   lstmGateBits: u32,
-  _pad0: u32,
+  maxTokLen: u32,
 }
 @group(0) @binding(0) var<uniform> p: GreedyParams;
 @group(0) @binding(1) var<storage, read> ep_buf: array<f32>;      // [T, 512]
@@ -1433,6 +1433,8 @@ var<workgroup> wg_max: array<f32, 64>;
 var<workgroup> wg_idx: array<u32, 64>;
 var<workgroup> wg_dur: array<f32, 5>;
 var<workgroup> wg_ctrl: array<u32, 4>; // [0]=t, [1]=emit, [2]=emitGid, [3]=run
+var<workgroup> wg_done: u32;
+var<workgroup> wg_emit: u32;
 
 fn sigmoid_f(x: f32) -> f32 {
   return 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
@@ -1477,9 +1479,11 @@ fn main(
   if (tid == 0u) {
     out_buf[outBase] = 0u;
     wg_ctrl[0] = tStart;
-    wg_ctrl[1] = 1u; // run initial blank LSTM + decOut
+    wg_ctrl[1] = 0u;
     wg_ctrl[2] = 0u;
     wg_ctrl[3] = 0u;
+    wg_done = select(0u, 1u, tStart >= tEnd);
+    wg_emit = 0u;
   }
   workgroupBarrier();
 
@@ -1525,8 +1529,8 @@ fn main(
 
   var count = 0u;
   loop {
+    if (workgroupUniformLoad(&wg_done) != 0u) { break; }
     let t = wg_ctrl[0];
-    if (t >= tEnd) { break; }
 
     let epOff = t * 512u;
     for (var c = tid; c < 512u; c += 64u) {
@@ -1579,9 +1583,11 @@ fn main(
         for (var k = 2u; k < p.numDur; k++) {
           if (wg_dur[k] > dm) { dm = wg_dur[k]; d = k; }
         }
-        wg_ctrl[0] = t + d;
-        wg_ctrl[1] = 0u;
+        let nextT = t + d;
+        wg_ctrl[0] = nextT;
         wg_ctrl[3] = 0u;
+        wg_done = select(0u, 1u, nextT >= tEnd);
+        wg_emit = 0u;
       } else {
         var d = 0u;
         var dm = wg_dur[0];
@@ -1599,15 +1605,16 @@ fn main(
           d = 1u;
           run = 0u;
         }
-        wg_ctrl[0] = t + d;
-        wg_ctrl[1] = 1u;
+        let nextT = t + d;
+        wg_ctrl[0] = nextT;
         wg_ctrl[2] = gid;
         wg_ctrl[3] = run;
+        wg_done = select(0u, 1u, nextT >= tEnd);
+        wg_emit = select(0u, 1u, nextT < tEnd);
       }
     }
-    workgroupBarrier();
 
-    if (wg_ctrl[1] == 1u) {
+    if (workgroupUniformLoad(&wg_emit) == 1u) {
       let gid = wg_ctrl[2];
       // Shift e0 <- e1 and load emb[gid] -> e1
       let g = tid >> 3u;
@@ -1687,7 +1694,7 @@ struct PrecompParams {
   jdecScaleOff: u32,
   jdecBiasOff: u32,
   lstmGateBits: u32,
-  _pad0: u32,
+  maxTokLen: u32,
 }
 @group(0) @binding(0) var<uniform> p: PrecompParams;
 @group(0) @binding(1) var<storage, read> spans_buf: array<u32>;  // [numSpans * 4]: (tokStart, tokLen, decRowStart, 0)
@@ -1813,9 +1820,10 @@ fn main(
   }
   workgroupBarrier();
 
-  // Step 0 (blank) through Step tokLen (all tokens)
-  for (var step = 0u; step <= tokLen; step++) {
-    if (step > 0u) {
+  // Step 0 (blank) through Step maxTokLen (uniform loop bound for strict Chrome Tint uniformity)
+  for (var step = 0u; step <= p.maxTokLen; step++) {
+    let inRange = step <= tokLen;
+    if (step > 0u && inRange) {
       let gid = toks_buf[tokStart + step - 1u];
       let sc = scale_pool[p.embScaleOff + gid * 8u + g];
       let pk = q4_pool[p.embQ4Off + gid * 64u + g * 8u + w];
@@ -1823,46 +1831,54 @@ fn main(
         wg_e0[embBase + k] = wg_e1[embBase + k];
         wg_e1[embBase + k] = (f32((pk >> (k * 4u)) & 15u) - 8.0) * sc;
       }
-      workgroupBarrier();
     }
+    workgroupBarrier();
 
     var newH: array<f32, 8>;
-    for (var k = 0u; k < 8u; k++) {
-      let j = tid + k * 64u;
-      let rI = j;
-      let rF = 512u + j;
-      let rG = 1024u + j;
-      let rO = 1536u + j;
-      let gi = sigmoid_f(f32_pool[p.ihBiasOff + rI] + dot_q4_512_e1(p.ihQ4Off + rI * 64u, p.ihScaleOff + rI * 8u) + dot_q4_512_lh(p.hhQ4Off + rI * 64u, p.hhScaleOff + rI * 8u));
-      let gf = sigmoid_f(f32_pool[p.ihBiasOff + rF] + dot_q4_512_e1(p.ihQ4Off + rF * 64u, p.ihScaleOff + rF * 8u) + dot_q4_512_lh(p.hhQ4Off + rF * 64u, p.hhScaleOff + rF * 8u));
-      let gg = safe_tanh(f32_pool[p.ihBiasOff + rG] + dot_q4_512_e1(p.ihQ4Off + rG * 64u, p.ihScaleOff + rG * 8u) + dot_q4_512_lh(p.hhQ4Off + rG * 64u, p.hhScaleOff + rG * 8u));
-      let go = sigmoid_f(f32_pool[p.ihBiasOff + rO] + dot_q4_512_e1(p.ihQ4Off + rO * 64u, p.ihScaleOff + rO * 8u) + dot_q4_512_lh(p.hhQ4Off + rO * 64u, p.hhScaleOff + rO * 8u));
-      let cj = gf * wg_lc[j] + gi * gg;
-      wg_lc[j] = cj;
-      newH[k] = go * safe_tanh(cj);
+    if (inRange) {
+      for (var k = 0u; k < 8u; k++) {
+        let j = tid + k * 64u;
+        let rI = j;
+        let rF = 512u + j;
+        let rG = 1024u + j;
+        let rO = 1536u + j;
+        let gi = sigmoid_f(f32_pool[p.ihBiasOff + rI] + dot_q4_512_e1(p.ihQ4Off + rI * 64u, p.ihScaleOff + rI * 8u) + dot_q4_512_lh(p.hhQ4Off + rI * 64u, p.hhScaleOff + rI * 8u));
+        let gf = sigmoid_f(f32_pool[p.ihBiasOff + rF] + dot_q4_512_e1(p.ihQ4Off + rF * 64u, p.ihScaleOff + rF * 8u) + dot_q4_512_lh(p.hhQ4Off + rF * 64u, p.hhScaleOff + rF * 8u));
+        let gg = safe_tanh(f32_pool[p.ihBiasOff + rG] + dot_q4_512_e1(p.ihQ4Off + rG * 64u, p.ihScaleOff + rG * 8u) + dot_q4_512_lh(p.hhQ4Off + rG * 64u, p.hhScaleOff + rG * 8u));
+        let go = sigmoid_f(f32_pool[p.ihBiasOff + rO] + dot_q4_512_e1(p.ihQ4Off + rO * 64u, p.ihScaleOff + rO * 8u) + dot_q4_512_lh(p.hhQ4Off + rO * 64u, p.hhScaleOff + rO * 8u));
+        let cj = gf * wg_lc[j] + gi * gg;
+        wg_lc[j] = cj;
+        newH[k] = go * safe_tanh(cj);
+      }
     }
     workgroupBarrier();
-    for (var k = 0u; k < 8u; k++) {
-      wg_lh[tid + k * 64u] = newH[k];
-    }
-    workgroupBarrier();
-
-    for (var k = 0u; k < 8u; k++) {
-      let o = tid + k * 64u;
-      let g4 = (o >> 2u) << 2u;
-      let wb = p.convWOff + o * 8u;
-      let a = f32_pool[wb + 0u] * wg_e0[g4 + 0u] + f32_pool[wb + 1u] * wg_e1[g4 + 0u]
-            + f32_pool[wb + 2u] * wg_e0[g4 + 1u] + f32_pool[wb + 3u] * wg_e1[g4 + 1u]
-            + f32_pool[wb + 4u] * wg_e0[g4 + 2u] + f32_pool[wb + 5u] * wg_e1[g4 + 2u]
-            + f32_pool[wb + 6u] * wg_e0[g4 + 3u] + f32_pool[wb + 7u] * wg_e1[g4 + 3u];
-      wg_h[o] = max(a, 0.0) + lstmGate * dot_q4_512_lh(p.lprojQ4Off + o * 64u, p.lprojScaleOff + o * 8u);
+    if (inRange) {
+      for (var k = 0u; k < 8u; k++) {
+        wg_lh[tid + k * 64u] = newH[k];
+      }
     }
     workgroupBarrier();
 
-    let outRowOff = (decRowStart + step) * 512u;
-    for (var k = 0u; k < 8u; k++) {
-      let o = tid + k * 64u;
-      dec_buf[outRowOff + o] = f32_pool[p.jdecBiasOff + o] + dot_q4_512_h(p.jdecQ4Off + o * 64u, p.jdecScaleOff + o * 8u);
+    if (inRange) {
+      for (var k = 0u; k < 8u; k++) {
+        let o = tid + k * 64u;
+        let g4 = (o >> 2u) << 2u;
+        let wb = p.convWOff + o * 8u;
+        let a = f32_pool[wb + 0u] * wg_e0[g4 + 0u] + f32_pool[wb + 1u] * wg_e1[g4 + 0u]
+              + f32_pool[wb + 2u] * wg_e0[g4 + 1u] + f32_pool[wb + 3u] * wg_e1[g4 + 1u]
+              + f32_pool[wb + 4u] * wg_e0[g4 + 2u] + f32_pool[wb + 5u] * wg_e1[g4 + 2u]
+              + f32_pool[wb + 6u] * wg_e0[g4 + 3u] + f32_pool[wb + 7u] * wg_e1[g4 + 3u];
+        wg_h[o] = max(a, 0.0) + lstmGate * dot_q4_512_lh(p.lprojQ4Off + o * 64u, p.lprojScaleOff + o * 8u);
+      }
+    }
+    workgroupBarrier();
+
+    if (inRange) {
+      let outRowOff = (decRowStart + step) * 512u;
+      for (var k = 0u; k < 8u; k++) {
+        let o = tid + k * 64u;
+        dec_buf[outRowOff + o] = f32_pool[p.jdecBiasOff + o] + dot_q4_512_h(p.jdecQ4Off + o * 64u, p.jdecScaleOff + o * 8u);
+      }
     }
     workgroupBarrier();
   }
@@ -2012,7 +2028,7 @@ export class TinyAsrWebGpuEncoder {
     enc.useF16 = hasF16;
     enc.q4TileM = hasF16 ? 32 : 16;
     enc.pieces.push(...model.pieces);
-    enc.initWeightsAndPipelines(model);
+    await enc.initWeightsAndPipelines(model);
     return enc;
   }
 
@@ -2038,7 +2054,7 @@ export class TinyAsrWebGpuEncoder {
     return buf;
   }
 
-  private initWeightsAndPipelines(model: TzfModelData): void {
+  private async initWeightsAndPipelines(model: TzfModelData): Promise<void> {
     const cfg = model.cfg;
     const nStacks = cfg.n_stacks;
     this.posDim = cfg.pos_dim;
@@ -2515,7 +2531,7 @@ export class TinyAsrWebGpuEncoder {
       entryPoint: string,
       layout: "auto" | GPUPipelineLayout = "auto",
     ) =>
-      d.createComputePipeline({
+      d.createComputePipelineAsync({
         layout,
         compute: { module: mod, entryPoint },
       });
@@ -2534,24 +2550,45 @@ export class TinyAsrWebGpuEncoder {
     });
     const mPrecomp = d.createShaderModule({ code: PRECOMPUTE_DEC_WGSL });
 
-    this.pQ4Matmul = mkPipe(mQ4, "main");
-    this.pConv3x3 = mkPipe(mEmb, "conv3x3");
-    this.pDw7x7 = mkPipe(mEmb, "dw7x7");
-    this.pAttnScores = mkPipe(mAttn, "scores_softmax", pl5);
-    this.pAttnWeighted = mkPipe(mAttn, "weighted_v", pl5);
-    this.pGluGate = mkPipe(mMisc, "glu_gate", pl5);
-    this.pNonlinPre = mkPipe(mMisc, "nonlin_pre", pl5);
-    this.pConvDw = mkPipe(mMisc, "conv_dw", pl5);
-    this.pBiasNormBypass = mkPipe(mMisc, "bias_norm_bypass", pl5);
-    this.pBypassOnly = mkPipe(mMisc, "bypass_only", pl5);
-    this.pAddVec = mkPipe(mMisc, "add_vec", pl5);
-    this.pConvertCh = mkPipe(mMisc, "convert_ch", pl5);
-    this.pDownsample = mkPipe(mMisc, "downsample", pl5);
-    this.pUpsampleBypass = mkPipe(mMisc, "upsample_bypass", pl5);
-    this.pCopySliceCh = mkPipe(mMisc, "copy_slice_ch", pl5);
-    this.pJoinerAlign = mkPipe(mAlign, "main");
-    this.pGreedyTdt = mkPipe(mGreedy, "main");
-    this.pPrecompDec = mkPipe(mPrecomp, "main");
+    [
+      this.pQ4Matmul,
+      this.pConv3x3,
+      this.pDw7x7,
+      this.pAttnScores,
+      this.pAttnWeighted,
+      this.pGluGate,
+      this.pNonlinPre,
+      this.pConvDw,
+      this.pBiasNormBypass,
+      this.pBypassOnly,
+      this.pAddVec,
+      this.pConvertCh,
+      this.pDownsample,
+      this.pUpsampleBypass,
+      this.pCopySliceCh,
+      this.pJoinerAlign,
+      this.pGreedyTdt,
+      this.pPrecompDec,
+    ] = await Promise.all([
+      mkPipe(mQ4, "main"),
+      mkPipe(mEmb, "conv3x3"),
+      mkPipe(mEmb, "dw7x7"),
+      mkPipe(mAttn, "scores_softmax", pl5),
+      mkPipe(mAttn, "weighted_v", pl5),
+      mkPipe(mMisc, "glu_gate", pl5),
+      mkPipe(mMisc, "nonlin_pre", pl5),
+      mkPipe(mMisc, "conv_dw", pl5),
+      mkPipe(mMisc, "bias_norm_bypass", pl5),
+      mkPipe(mMisc, "bypass_only", pl5),
+      mkPipe(mMisc, "add_vec", pl5),
+      mkPipe(mMisc, "convert_ch", pl5),
+      mkPipe(mMisc, "downsample", pl5),
+      mkPipe(mMisc, "upsample_bypass", pl5),
+      mkPipe(mMisc, "copy_slice_ch", pl5),
+      mkPipe(mAlign, "main"),
+      mkPipe(mGreedy, "main"),
+      mkPipe(mPrecomp, "main"),
+    ]);
 
     // Allocate reusable activation scratch buffers for maxFbankT = 2048 (~20.5s)
     const RW =
@@ -3430,6 +3467,12 @@ export class TinyAsrWebGpuEncoder {
       usage: GPUBufferUsage.STORAGE,
     });
 
+    let maxTokLen = 0;
+    for (let s = 0; s < numSpans; s++) {
+      const len = spansMeta[s * 4 + 1];
+      if (len > maxTokLen) maxTokLen = len;
+    }
+
     const f32View = new Float32Array([this.decLstmGate]);
     const lstmGateBits = new Uint32Array(f32View.buffer)[0];
     const preU = mkTmp(
@@ -3449,7 +3492,7 @@ export class TinyAsrWebGpuEncoder {
         this.decJoinerProj.scaleOff,
         this.decJoinerProj.biasOff,
         lstmGateBits,
-        0,
+        maxTokLen,
       ]),
       GPUBufferUsage.UNIFORM,
     );
