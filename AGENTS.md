@@ -6,7 +6,7 @@ Check command: `bun run check`.
 
 - **100% client-side:** never bundle `onnxruntime-web` (aliased to `src/ort-shim.ts` in `vite.config.ts`) and keep all model/WASM assets self-hosted under `public/`.
 - **Firefox WebGPU (`naga`) compatibility:** never pass `ptr<storage, ...>` as WGSL function parameters in `src/umdx-webgpu.ts`, and gate `shader-f16` strictly behind `adapter.features.has("shader-f16")`.
-- **Subpath-safe assets:** resolve all `public/` asset URLs via `import.meta.env.BASE_URL` so GitHub Pages subpath deploys (`/tinyasr-lyrics/`) and local dev (`/`) both work.
+- **Subpath-safe assets:** resolve all `public/` asset URLs via `import.meta.env.BASE_URL` so both `lyrics.slopworks.org` (`/`) and subpath deploys work.
 - **No `SharedArrayBuffer` dependency:** keep ASR and separation single-threaded per worker so GitHub Pages works without custom `COOP`/`COEP` headers.
 
 ### Definition of done

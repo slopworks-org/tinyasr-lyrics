@@ -6,7 +6,7 @@ Client-side browser app for generating word-level lyric timestamps (`.lrc`, enha
 - **Speech recognition & timing:** ultra-compressed multilingual TinyASR (`20.3 MB`, English / Russian / Ukrainian) running in single-threaded WASM SIMD with optional two-pass guided decoding when lyrics are provided.
 - **Auto lyrics lookup:** reads embedded audio tags (ID3v2/v1, MP4/M4A, FLAC, OGG) or filename + duration and fetches plain lyrics from [LRCLIB](https://lrclib.net) directly from the browser, with manual search and fallback to fully offline mode.
 
-Live site: **https://slopworks-org.github.io/tinyasr-lyrics/**
+Live site: **https://lyrics.slopworks.org/**
 
 ## Development
 

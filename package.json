@@ -10,7 +10,7 @@
   "bugs": {
     "url": "https://github.com/slopworks-org/tinyasr-lyrics/issues"
   },
-  "homepage": "https://slopworks-org.github.io/tinyasr-lyrics/",
+  "homepage": "https://lyrics.slopworks.org/",
   "type": "module",
   "engines": {
     "bun": ">=1.5.0"
