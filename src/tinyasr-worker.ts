@@ -331,23 +331,33 @@ async function handleTranscribe(req: TinyAsrWorkerRequest): Promise<void> {
 
       if (rough.lines.length > 0 && rough.words.length > 0) {
         const W = rough.words.length;
-        const spanSize = 35;
         const spanReqs: AlignSpanRequest[] = [];
-        for (let w0 = 0; w0 < W; w0 += spanSize) {
-          const w1 = Math.min(W, w0 + spanSize);
-          const tLoSec =
-            w0 === 0 ? 0 : Math.max(0, rough.words[w0].start - 2.0);
-          const tHiSec =
-            w1 === W
-              ? durationSec
-              : Math.min(durationSec, rough.words[w1 - 1].end + 2.0);
-          const slice = rough.words.slice(w0, w1);
-          spanReqs.push({
-            tStart: Math.max(0, Math.floor(tLoSec * 25)),
-            tEnd: Math.min(totalT, Math.ceil(tHiSec * 25)),
-            words: slice.map((w) => w.text),
-            wordRoughTimes: slice.map((w) => ({ start: w.start, end: w.end })),
-          });
+        let wCursor = 0;
+        let spanStartW = 0;
+        for (let li = 0; li < rough.lines.length; li++) {
+          wCursor += rough.lines[li].words.length;
+          const isLast = li === rough.lines.length - 1;
+          if (wCursor - spanStartW >= 32 || isLast) {
+            const tLoSec =
+              spanStartW === 0
+                ? 0
+                : Math.max(0, rough.words[spanStartW].start - 2.5);
+            const tHiSec =
+              wCursor === W
+                ? durationSec
+                : Math.min(durationSec, rough.words[wCursor - 1].end + 2.5);
+            const slice = rough.words.slice(spanStartW, wCursor);
+            spanReqs.push({
+              tStart: Math.max(0, Math.floor(tLoSec * 25)),
+              tEnd: Math.min(totalT, Math.ceil(tHiSec * 25)),
+              words: slice.map((w) => w.text),
+              wordRoughTimes: slice.map((w) => ({
+                start: w.start,
+                end: w.end,
+              })),
+            });
+            spanStartW = wCursor;
+          }
         }
 
         const alignedSpans = await tdt.forceAlignSpans(
