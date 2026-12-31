@@ -314,7 +314,11 @@ function downloadText(
 }
 
 // Render lyric lines and cache all DOM references; each word runs strictly until the next word's start
-function renderLyrics(lines: LyricLine[], streaming = false) {
+function renderLyrics(
+  lines: LyricLine[],
+  streaming = false,
+  emptyKey?: MessageKey,
+) {
   currentLines = lines;
   cachedLineEls = [];
   cachedTsEls = [];
@@ -324,9 +328,8 @@ function renderLyrics(lines: LyricLine[], streaming = false) {
   lastActiveWordGlobalIdx = -1;
 
   if (!lines.length) {
-    lyricsStage.innerHTML = `<div class="lyrics-empty">${t(
-      streaming ? "lyricsStreaming" : "lyricsNotFound",
-    )}</div>`;
+    const key = emptyKey ?? (streaming ? "lyricsStreaming" : "lyricsNotFound");
+    lyricsStage.innerHTML = `<div class="lyrics-empty">${t(key)}</div>`;
     return;
   }
 
@@ -879,12 +882,15 @@ function applyCustomLyricsAlignment() {
     showActiveLyricsView();
     return;
   }
-  lastAligned = alignLyricsToAsr(
-    text,
-    lastAsr.words,
-    lastSep.durationSec,
-    lastAsr.vocalPcm16k,
-  );
+  lastAligned =
+    lastAsr.preAligned && lastAsr.preAligned.sourceText === text
+      ? lastAsr.preAligned.result
+      : alignLyricsToAsr(
+          text,
+          lastAsr.words,
+          lastSep.durationSec,
+          lastAsr.vocalPcm16k,
+        );
   lyricsSource = lastAligned.lines.length > 0 ? "aligned" : "asr";
   showActiveLyricsView();
 }
@@ -947,6 +953,7 @@ sourcePills.forEach((pill) => {
 
 // Stage 2: TinyASR on extracted vocal track
 async function runAsrOnly(sep: SeparationResult) {
+  const hasKnownLyrics = customLyricsInput.value.trim().length > 0;
   stageAsr.classList.remove("done");
   stageAsr.classList.add("active");
   asrBar.style.width = "5%";
@@ -955,7 +962,7 @@ async function runAsrOnly(sep: SeparationResult) {
   setExportEnabled(false);
   sourceSwitch.hidden = true;
   lyricsSub.textContent = "";
-  renderLyrics([], true);
+  renderLyrics([], true, hasKnownLyrics ? "lyricsAligning" : "lyricsStreaming");
 
   const { tinyAsrEngine } = await loadTinyAsrModule();
   const input = sep.vocalsPcm
@@ -975,10 +982,15 @@ async function runAsrOnly(sep: SeparationResult) {
       asrMsg.textContent = message;
       asrMetric.textContent = `${Math.round(overall * 100)}%`;
     },
-    onPartialWords: (rawWords) => {
-      const { lines } = buildLyricLines(rawWords, sep.durationSec);
-      renderLyrics(lines, true);
-    },
+    // Only stream raw recognized words when no reference lyrics were provided
+    ...(!hasKnownLyrics
+      ? {
+          onPartialWords: (rawWords) => {
+            const { lines } = buildLyricLines(rawWords, sep.durationSec);
+            renderLyrics(lines, true);
+          },
+        }
+      : {}),
   });
 
   lastAsr = asr;
@@ -986,7 +998,6 @@ async function runAsrOnly(sep: SeparationResult) {
   stageAsr.classList.add("done");
   asrBar.style.width = "100%";
   asrMetric.textContent = formatSec(asr.elapsedSec);
-  asrMsg.textContent = `${formatWordsCount(asr.words.length)}, ${displayLangName(asr.detectedLang)}`;
 
   updateCustomLyricsButtons();
   if (customLyricsInput.value.trim().length > 0) {
@@ -996,6 +1007,13 @@ async function runAsrOnly(sep: SeparationResult) {
     lyricsSource = "asr";
     showActiveLyricsView();
   }
+
+  const displayWordCount =
+    lastAligned && lastAligned.words.length > 0
+      ? lastAligned.words.length
+      : asr.words.length;
+  const backendSuffix = asr.backend === "webgpu" ? " (WebGPU)" : "";
+  asrMsg.textContent = `${formatWordsCount(displayWordCount)}, ${displayLangName(asr.detectedLang)}${backendSuffix}`;
 }
 
 // Full 2-stage pipeline: extract vocals in memory for ASR, play user's original file

@@ -51,6 +51,21 @@ export async function buildApp(options?: {
   }
   const workerFile = path.basename(workerBuild.outputs[0].path);
 
+  const asrWorkerBuild = await Bun.build({
+    entrypoints: [path.join(rootDir, "src/tinyasr-worker.ts")],
+    outdir: distDir,
+    naming: "tinyasr-worker-[hash].[ext]",
+    target: "browser",
+    format: "esm",
+    minify,
+    plugins: [ortShimPlugin],
+  });
+  if (!asrWorkerBuild.success || asrWorkerBuild.outputs.length === 0) {
+    for (const log of asrWorkerBuild.logs) console.error(log);
+    throw new Error("TinyASR worker build failed");
+  }
+  const asrWorkerFile = path.basename(asrWorkerBuild.outputs[0].path);
+
   const appBuild = await Bun.build({
     entrypoints: [path.join(rootDir, "index.html")],
     outdir: distDir,
@@ -60,6 +75,7 @@ export async function buildApp(options?: {
     minify,
     define: {
       SEPARATOR_WORKER_FILE: JSON.stringify(workerFile),
+      TINYASR_WORKER_FILE: JSON.stringify(asrWorkerFile),
     },
     plugins: [ortShimPlugin],
   });
@@ -71,7 +87,11 @@ export async function buildApp(options?: {
   await cp(path.join(rootDir, "public"), distDir, { recursive: true });
 
   if (import.meta.main) {
-    for (const out of [...appBuild.outputs, ...workerBuild.outputs]) {
+    for (const out of [
+      ...appBuild.outputs,
+      ...workerBuild.outputs,
+      ...asrWorkerBuild.outputs,
+    ]) {
       const rel = path.relative(rootDir, out.path);
       console.log(`${rel}  ${(out.size / 1024).toFixed(1)} kB`);
     }
