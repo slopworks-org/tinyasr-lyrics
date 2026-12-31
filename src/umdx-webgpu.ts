@@ -101,12 +101,18 @@ export function packF32ToU32PairF16(src: Float32Array): Uint32Array {
 //   (<= 14,336 B smem <= 16,384 B strict WebGPU 1.0 baseline limit).
 // ============================================================================
 
-function buildShaders(useF16: boolean, isMobile: boolean) {
+function buildShaders(useF16: boolean, isMobile: boolean, tileCo4: number) {
   const hdr = useF16 ? "enable f16;\n" : "";
   const V4 = useF16 ? "vec4<f16>" : "vec4<f32>";
   const Z = useF16 ? "0.0h" : "0.0";
   const Z4 = `${V4}(${Z})`;
   const bufType = useF16 ? "array<vec4<f16>>" : "array<u32>";
+  const wgThreads = 8 * tileCo4; // 64 (tileCo4=8, baseCh=32) or 96 (tileCo4=12, baseCh=48)
+  const wConv3Size = 36 * tileCo4; // 4 ci * 9 k * tileCo4
+  const wConv3CiStride = 9 * tileCo4;
+  const wDownSize = 16 * tileCo4; // 4 ci * 4 k * tileCo4
+  const wUpSize = 64 * tileCo4; // 16 ci * 4 k * tileCo4
+  const w2x2CiStride = 4 * tileCo4;
 
   // Read/write 4 packed f16 elements at vec4 index `idx` (zero bitcast!)
   const readV4 = (buf: string, idx: string) =>
@@ -244,9 +250,10 @@ fn main(
 `;
 
   // Shader 2: Vectorized Tiled Conv3x3 stride=1 pad=1 + Bias + ReLU (~75% of network FLOPs!)
-  // Workgroup: 4x2x12 = 96 threads -> [TILE_CO=48, TILE_H=(2 mobile / 4 desktop), TILE_W=32], TILE_CI=4.
+  // Workgroup: 4x2x(tileCo4) = 64 (baseCh=32) or 96 (baseCh=48) threads ->
+  // [TILE_CO=32/48, TILE_H=(2 mobile / 4 desktop), TILE_W=32], TILE_CI=4.
   // Both wg_x and wg_w are `array<vec4<S>>` (zero scalar bounds-checks, zero bank conflicts!).
-  // Shared memory: 4,736 B (mobile f16) / 5,376 B (desktop f16) / <= 10,752 B (f32) <= 16,384 B baseline!
+  // Shared memory <= 5,376 B (f16) / <= 10,752 B (f32) <= 16,384 B strict WebGPU 1.0 baseline!
   // Mobile profile uses 1 row/thread (<= 48 32-bit regs/thread) to eliminate register spilling on PowerVR/Mali/Adreno.
   const conv3x3 = isMobile
     ? /* wgsl */ `${hdr}
@@ -258,9 +265,9 @@ struct Params { H: u32, W: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(4) var<storage, read_write> y_buf: ${bufType};
 
 var<workgroup> wg_x: array<${V4}, 160>; // [4 ci][4 ih][10 w4]
-var<workgroup> wg_w: array<${V4}, 432>; // [4 ci][9 k][12 co4]
+var<workgroup> wg_w: array<${V4}, ${wConv3Size}>; // [4 ci][9 k][${tileCo4} co4]
 
-@compute @workgroup_size(4, 2, 12)
+@compute @workgroup_size(4, 2, ${tileCo4})
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -268,10 +275,10 @@ fn main(
 ) {
   let lx = lid.x; // 0..3 -> 2 vec4 = 8 px wide
   let ly = lid.y; // 0..1 -> 1 row tall
-  let lz = lid.z; // 0..11 -> 4 Cout (total 48)
+  let lz = lid.z; // 0..${tileCo4 - 1} -> 4 Cout (total ${tileCo4 * 4})
   let w4Base = wid.x * 8u;
   let hBase = wid.y * 2u;
-  let co4Base = wid.z * 12u;
+  let co4Base = wid.z * ${tileCo4}u;
   let co0 = (co4Base + lz) * 4u;
 
   let b0 = select(0.0, bias[co0 + 0u], co0 + 0u < p.Cout);
@@ -289,7 +296,7 @@ fn main(
   let coutVec4 = p.Cout >> 2u;
 
   for (var ciBase = 0u; ciBase < p.Cin; ciBase += 4u) {
-    for (var idx = tid; idx < 160u; idx += 96u) {
+    for (var idx = tid; idx < 160u; idx += ${wgThreads}u) {
       let tmp = idx / 10u;
       let u = idx - tmp * 10u;
       let lci = tmp >> 2u;
@@ -304,9 +311,9 @@ fn main(
       wg_x[idx] = xv;
     }
 
-    for (var idx = tid; idx < 432u; idx += 96u) {
-      let ck = idx / 12u;
-      let co4 = idx - ck * 12u;
+    for (var idx = tid; idx < ${wConv3Size}u; idx += ${wgThreads}u) {
+      let ck = idx / ${tileCo4}u;
+      let co4 = idx - ck * ${tileCo4}u;
       let lci = ck / 9u;
       let k = ck - lci * 9u;
       let gci = ciBase + lci;
@@ -330,7 +337,7 @@ fn main(
     }
     for (var lci = 0u; lci < 4u; lci++) {
       let xb = (lci * 4u + ly) * 10u + lx * 2u;
-      let wb = lci * 108u + lz;
+      let wb = lci * ${wConv3CiStride}u + lz;
 
       // ky = 0
       var rL = wg_x[xb + 0u]; var rA = wg_x[xb + 1u]; var rB = wg_x[xb + 2u]; var rR = wg_x[xb + 3u];
@@ -341,13 +348,13 @@ fn main(
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 12u];
+      wv = wg_w[wb + ${tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(rA, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(rB, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(rA, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(rB, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(rA, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(rB, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(rA, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(rB, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 24u];
+      wv = wg_w[wb + ${2 * tileCo4}u];
       x0 = ${V4}(rA.yzw, rB.x); x1 = ${V4}(rB.yzw, rR.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(x0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(x1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
@@ -356,20 +363,20 @@ fn main(
 
       // ky = 1
       rL = wg_x[xb + 10u]; rA = wg_x[xb + 11u]; rB = wg_x[xb + 12u]; rR = wg_x[xb + 13u];
-      wv = wg_w[wb + 36u];
+      wv = wg_w[wb + ${3 * tileCo4}u];
       x0 = ${V4}(rL.w, rA.xyz); x1 = ${V4}(rA.w, rB.xyz);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(x0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(x1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 48u];
+      wv = wg_w[wb + ${4 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(rA, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(rB, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(rA, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(rB, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(rA, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(rB, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(rA, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(rB, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 60u];
+      wv = wg_w[wb + ${5 * tileCo4}u];
       x0 = ${V4}(rA.yzw, rB.x); x1 = ${V4}(rB.yzw, rR.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(x0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(x1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
@@ -378,20 +385,20 @@ fn main(
 
       // ky = 2
       rL = wg_x[xb + 20u]; rA = wg_x[xb + 21u]; rB = wg_x[xb + 22u]; rR = wg_x[xb + 23u];
-      wv = wg_w[wb + 72u];
+      wv = wg_w[wb + ${6 * tileCo4}u];
       x0 = ${V4}(rL.w, rA.xyz); x1 = ${V4}(rA.w, rB.xyz);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(x0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(x1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 84u];
+      wv = wg_w[wb + ${7 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(rA, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(rB, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(rA, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(rB, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(rA, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(rB, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(rA, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(rB, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 96u];
+      wv = wg_w[wb + ${8 * tileCo4}u];
       x0 = ${V4}(rA.yzw, rB.x); x1 = ${V4}(rB.yzw, rR.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(x0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(x1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
@@ -432,9 +439,9 @@ struct Params { H: u32, W: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(4) var<storage, read_write> y_buf: ${bufType};
 
 var<workgroup> wg_x: array<${V4}, 240>; // [4 ci][6 ih][10 w4] (8 center + 1 left + 1 right halo)
-var<workgroup> wg_w: array<${V4}, 432>; // [4 ci][9 k][12 co4]
+var<workgroup> wg_w: array<${V4}, ${wConv3Size}>; // [4 ci][9 k][${tileCo4} co4]
 
-@compute @workgroup_size(4, 2, 12)
+@compute @workgroup_size(4, 2, ${tileCo4})
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -442,10 +449,10 @@ fn main(
 ) {
   let lx = lid.x; // 0..3 -> 2 vec4 = 8 px wide
   let ly = lid.y; // 0..1 -> 2 rows tall
-  let lz = lid.z; // 0..11 -> 4 Cout (total 48)
+  let lz = lid.z; // 0..${tileCo4 - 1} -> 4 Cout (total ${tileCo4 * 4})
   let w4Base = wid.x * 8u;
   let hBase = wid.y * 4u;
-  let co4Base = wid.z * 12u;
+  let co4Base = wid.z * ${tileCo4}u;
   let co0 = (co4Base + lz) * 4u;
 
   let b0 = select(0.0, bias[co0 + 0u], co0 + 0u < p.Cout);
@@ -463,8 +470,8 @@ fn main(
   let coutVec4 = p.Cout >> 2u;
 
   for (var ciBase = 0u; ciBase < p.Cin; ciBase += 4u) {
-    // Cooperative load of wg_x (240 vec4s across 96 threads -> 3 iterations)
-    for (var idx = tid; idx < 240u; idx += 96u) {
+    // Cooperative load of wg_x (240 vec4s across ${wgThreads} threads)
+    for (var idx = tid; idx < 240u; idx += ${wgThreads}u) {
       let tmp = idx / 10u;
       let u = idx - tmp * 10u;
       let lci = tmp / 6u;
@@ -479,10 +486,10 @@ fn main(
       wg_x[idx] = xv;
     }
 
-    // Cooperative load of wg_w (432 vec4s across 96 threads -> 5 iterations, 100% coalesced!)
-    for (var idx = tid; idx < 432u; idx += 96u) {
-      let ck = idx / 12u;
-      let co4 = idx - ck * 12u;
+    // Cooperative load of wg_w (${wConv3Size} vec4s across ${wgThreads} threads, 100% coalesced!)
+    for (var idx = tid; idx < ${wConv3Size}u; idx += ${wgThreads}u) {
+      let ck = idx / ${tileCo4}u;
+      let co4 = idx - ck * ${tileCo4}u;
       let lci = ck / 9u;
       let k = ck - lci * 9u;
       let gci = ciBase + lci;
@@ -509,7 +516,7 @@ fn main(
       let xb = (lci * 6u + ly * 2u) * 10u + lx * 2u;
       var r0L = wg_x[xb + 0u];  var r0A = wg_x[xb + 1u];  var r0B = wg_x[xb + 2u];  var r0R = wg_x[xb + 3u];
       var r1L = wg_x[xb + 10u]; var r1A = wg_x[xb + 11u]; var r1B = wg_x[xb + 12u]; var r1R = wg_x[xb + 13u];
-      let wb = lci * 108u + lz;
+      let wb = lci * ${wConv3CiStride}u + lz;
 
       // ky = 0 (rows 0 & 1)
       var wv = wg_w[wb + 0u];
@@ -520,13 +527,13 @@ fn main(
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(x2, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(x3, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(x2, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(x3, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 12u];
+      wv = wg_w[wb + ${tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(r0A, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(r0B, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(r1A, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(r1B, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
       ${useF16 ? "t" : "a"}10 = fma(r0A, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(r0B, ${V4}(wv.y), ${useF16 ? "t" : "a"}11); ${useF16 ? "t" : "a"}12 = fma(r1A, ${V4}(wv.y), ${useF16 ? "t" : "a"}12); ${useF16 ? "t" : "a"}13 = fma(r1B, ${V4}(wv.y), ${useF16 ? "t" : "a"}13);
       ${useF16 ? "t" : "a"}20 = fma(r0A, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(r0B, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(r1A, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(r1B, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(r0A, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(r0B, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(r1A, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(r1B, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 24u];
+      wv = wg_w[wb + ${2 * tileCo4}u];
       x0 = ${V4}(r0A.yzw, r0B.x); x1 = ${V4}(r0B.yzw, r0R.x);
       x2 = ${V4}(r1A.yzw, r1B.x); x3 = ${V4}(r1B.yzw, r1R.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(x2, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(x3, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
@@ -538,7 +545,7 @@ fn main(
       r0L = r1L; r0A = r1A; r0B = r1B; r0R = r1R;
       r1L = wg_x[xb + 20u]; r1A = wg_x[xb + 21u]; r1B = wg_x[xb + 22u]; r1R = wg_x[xb + 23u];
 
-      wv = wg_w[wb + 36u];
+      wv = wg_w[wb + ${3 * tileCo4}u];
       x0 = ${V4}(r0L.w, r0A.xyz); x1 = ${V4}(r0A.w, r0B.xyz);
       x2 = ${V4}(r1L.w, r1A.xyz); x3 = ${V4}(r1A.w, r1B.xyz);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(x2, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(x3, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
@@ -546,13 +553,13 @@ fn main(
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(x2, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(x3, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(x2, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(x3, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 48u];
+      wv = wg_w[wb + ${4 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(r0A, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(r0B, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(r1A, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(r1B, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
       ${useF16 ? "t" : "a"}10 = fma(r0A, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(r0B, ${V4}(wv.y), ${useF16 ? "t" : "a"}11); ${useF16 ? "t" : "a"}12 = fma(r1A, ${V4}(wv.y), ${useF16 ? "t" : "a"}12); ${useF16 ? "t" : "a"}13 = fma(r1B, ${V4}(wv.y), ${useF16 ? "t" : "a"}13);
       ${useF16 ? "t" : "a"}20 = fma(r0A, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(r0B, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(r1A, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(r1B, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(r0A, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(r0B, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(r1A, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(r1B, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 60u];
+      wv = wg_w[wb + ${5 * tileCo4}u];
       x0 = ${V4}(r0A.yzw, r0B.x); x1 = ${V4}(r0B.yzw, r0R.x);
       x2 = ${V4}(r1A.yzw, r1B.x); x3 = ${V4}(r1B.yzw, r1R.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(x2, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(x3, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
@@ -564,7 +571,7 @@ fn main(
       r0L = r1L; r0A = r1A; r0B = r1B; r0R = r1R;
       r1L = wg_x[xb + 30u]; r1A = wg_x[xb + 31u]; r1B = wg_x[xb + 32u]; r1R = wg_x[xb + 33u];
 
-      wv = wg_w[wb + 72u];
+      wv = wg_w[wb + ${6 * tileCo4}u];
       x0 = ${V4}(r0L.w, r0A.xyz); x1 = ${V4}(r0A.w, r0B.xyz);
       x2 = ${V4}(r1L.w, r1A.xyz); x3 = ${V4}(r1A.w, r1B.xyz);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(x2, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(x3, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
@@ -572,13 +579,13 @@ fn main(
       ${useF16 ? "t" : "a"}20 = fma(x0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(x1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(x2, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(x3, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(x0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(x1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(x2, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(x3, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 84u];
+      wv = wg_w[wb + ${7 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(r0A, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(r0B, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(r1A, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(r1B, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
       ${useF16 ? "t" : "a"}10 = fma(r0A, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(r0B, ${V4}(wv.y), ${useF16 ? "t" : "a"}11); ${useF16 ? "t" : "a"}12 = fma(r1A, ${V4}(wv.y), ${useF16 ? "t" : "a"}12); ${useF16 ? "t" : "a"}13 = fma(r1B, ${V4}(wv.y), ${useF16 ? "t" : "a"}13);
       ${useF16 ? "t" : "a"}20 = fma(r0A, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(r0B, ${V4}(wv.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}22 = fma(r1A, ${V4}(wv.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}23 = fma(r1B, ${V4}(wv.z), ${useF16 ? "t" : "a"}23);
       ${useF16 ? "t" : "a"}30 = fma(r0A, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(r0B, ${V4}(wv.w), ${useF16 ? "t" : "a"}31); ${useF16 ? "t" : "a"}32 = fma(r1A, ${V4}(wv.w), ${useF16 ? "t" : "a"}32); ${useF16 ? "t" : "a"}33 = fma(r1B, ${V4}(wv.w), ${useF16 ? "t" : "a"}33);
 
-      wv = wg_w[wb + 96u];
+      wv = wg_w[wb + ${8 * tileCo4}u];
       x0 = ${V4}(r0A.yzw, r0B.x); x1 = ${V4}(r0B.yzw, r0R.x);
       x2 = ${V4}(r1A.yzw, r1B.x); x3 = ${V4}(r1B.yzw, r1R.x);
       ${useF16 ? "t" : "a"}00 = fma(x0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(x1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}02 = fma(x2, ${V4}(wv.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}03 = fma(x3, ${V4}(wv.x), ${useF16 ? "t" : "a"}03);
@@ -646,8 +653,7 @@ fn main(
 `;
 
   // Shader 3: Vectorized Tiled Conv2x2 stride=2 pad=0 + Bias + ReLU (Encoder Downsampling)
-  // Workgroup: 4x2x12 = 96 threads -> [TILE_CO=48, TILE_OH=2, TILE_OW=32], TILE_CI=4.
-  // Shared memory: (256 + 192) vec4 = 3,584 B (f16) / 7,168 B (f32) <= 16,384 B!
+  // Workgroup: 4x2x(tileCo4) = 64/96 threads -> [TILE_CO=32/48, TILE_OH=2, TILE_OW=32], TILE_CI=4.
   const conv2x2Down = /* wgsl */ `${hdr}
 struct Params { Hout: u32, Wout: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
@@ -657,9 +663,9 @@ struct Params { Hout: u32, Wout: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(4) var<storage, read_write> y_buf: ${bufType};
 
 var<workgroup> wg_x: array<${V4}, 256>; // [4 ci][4 ih][16 iw4]
-var<workgroup> wg_w: array<${V4}, 192>; // [4 ci][4 k][12 co4]
+var<workgroup> wg_w: array<${V4}, ${wDownSize}>; // [4 ci][4 k][${tileCo4} co4]
 
-@compute @workgroup_size(4, 2, 12)
+@compute @workgroup_size(4, 2, ${tileCo4})
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -667,10 +673,10 @@ fn main(
 ) {
   let lx = lid.x; // 0..3 -> 2 ow4 = 8 output px
   let ly = lid.y; // 0..1 -> 1 output row (2 input rows)
-  let lz = lid.z; // 0..11 -> 4 Cout (total 48)
+  let lz = lid.z; // 0..${tileCo4 - 1} -> 4 Cout (total ${tileCo4 * 4})
   let ow4Base = wid.x * 8u;
   let ohBase = wid.y * 2u;
-  let co4Base = wid.z * 12u;
+  let co4Base = wid.z * ${tileCo4}u;
   let co0 = (co4Base + lz) * 4u;
 
   let b0 = select(0.0, bias[co0 + 0u], co0 + 0u < p.Cout);
@@ -691,7 +697,7 @@ fn main(
   let coutVec4 = p.Cout >> 2u;
 
   for (var ciBase = 0u; ciBase < p.Cin; ciBase += 4u) {
-    for (var idx = tid; idx < 256u; idx += 96u) {
+    for (var idx = tid; idx < 256u; idx += ${wgThreads}u) {
       let lci = idx >> 6u;
       let lih = (idx >> 4u) & 3u;
       let liw4 = idx & 15u;
@@ -705,9 +711,9 @@ fn main(
       wg_x[idx] = xv;
     }
 
-    for (var idx = tid; idx < 192u; idx += 96u) {
-      let ck = idx / 12u;
-      let co4 = idx - ck * 12u;
+    for (var idx = tid; idx < ${wDownSize}u; idx += ${wgThreads}u) {
+      let ck = idx / ${tileCo4}u;
+      let co4 = idx - ck * ${tileCo4}u;
       let lci = ck >> 2u;
       let k = ck & 3u;
       let gci = ciBase + lci;
@@ -732,7 +738,7 @@ fn main(
     for (var lci = 0u; lci < 4u; lci++) {
       let xb0 = (lci * 4u + ly * 2u) * 16u + lx * 4u;
       let xb1 = xb0 + 16u;
-      let wb = lci * 48u + lz;
+      let wb = lci * ${w2x2CiStride}u + lz;
 
       // Row ky = 0
       let u0 = wg_x[xb0 + 0u]; let u1 = wg_x[xb0 + 1u];
@@ -748,7 +754,7 @@ fn main(
       ${useF16 ? "t" : "a"}20 = fma(e0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(e1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(e0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(e1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 12u];
+      wv = wg_w[wb + ${tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(o0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(o1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(o0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(o1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(o0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(o1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
@@ -762,13 +768,13 @@ fn main(
       let p0 = ${V4}(v0.y, v0.w, v1.y, v1.w);
       let p1 = ${V4}(v2.y, v2.w, v3.y, v3.w);
 
-      wv = wg_w[wb + 24u];
+      wv = wg_w[wb + ${2 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(f0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(f1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(f0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(f1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(f0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(f1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
       ${useF16 ? "t" : "a"}30 = fma(f0, ${V4}(wv.w), ${useF16 ? "t" : "a"}30); ${useF16 ? "t" : "a"}31 = fma(f1, ${V4}(wv.w), ${useF16 ? "t" : "a"}31);
 
-      wv = wg_w[wb + 36u];
+      wv = wg_w[wb + ${3 * tileCo4}u];
       ${useF16 ? "t" : "a"}00 = fma(p0, ${V4}(wv.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}01 = fma(p1, ${V4}(wv.x), ${useF16 ? "t" : "a"}01);
       ${useF16 ? "t" : "a"}10 = fma(p0, ${V4}(wv.y), ${useF16 ? "t" : "a"}10); ${useF16 ? "t" : "a"}11 = fma(p1, ${V4}(wv.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}20 = fma(p0, ${V4}(wv.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}21 = fma(p1, ${V4}(wv.z), ${useF16 ? "t" : "a"}21);
@@ -803,8 +809,8 @@ fn main(
 `;
 
   // Shader 4: Vectorized Tiled ConvTranspose2x2 stride=2 + FoldedBN + ReLU + EncoderSkipMul
-  // Workgroup: 4x2x12 = 96 threads -> [TILE_CO=48, TILE_IH=2 (4 oh), TILE_IW=16 (32 ow)], TILE_CI=16.
-  // Shared memory: (128 + 768) vec4 = 7,168 B (f16) / 14,336 B (f32) <= 16,384 B!
+  // Workgroup: 4x2x(tileCo4) = 64/96 threads -> [TILE_CO=32/48, TILE_IH=2 (4 oh), TILE_IW=16 (32 ow)], TILE_CI=16.
+  // Shared memory <= 7,168 B (f16) / <= 14,336 B (f32) <= 16,384 B!
   const convTranspose2x2UpMul = /* wgsl */ `${hdr}
 struct Params { Hout: u32, Wout: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(0) var<uniform> p: Params;
@@ -815,9 +821,9 @@ struct Params { Hout: u32, Wout: u32, Cin: u32, Cout: u32 }
 @group(0) @binding(5) var<storage, read_write> y_buf: ${bufType};
 
 var<workgroup> wg_x: array<${V4}, 128>; // [16 ci][2 ih][4 iw4]
-var<workgroup> wg_w: array<${V4}, 768>; // [16 ci][4 k][12 co4]
+var<workgroup> wg_w: array<${V4}, ${wUpSize}>; // [16 ci][4 k][${tileCo4} co4]
 
-@compute @workgroup_size(4, 2, 12)
+@compute @workgroup_size(4, 2, ${tileCo4})
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_id) lid: vec3<u32>,
@@ -825,10 +831,10 @@ fn main(
 ) {
   let lx = lid.x; // 0..3 -> 1 input vec4 (4 iw -> 8 ow = 2 output vec4)
   let ly = lid.y; // 0..1 -> 1 input row (2 output rows)
-  let lz = lid.z; // 0..11 -> 4 Cout (total 48)
+  let lz = lid.z; // 0..${tileCo4 - 1} -> 4 Cout (total ${tileCo4 * 4})
   let iw4Base = wid.x * 4u;
   let ihBase = wid.y * 2u;
-  let co4Base = wid.z * 12u;
+  let co4Base = wid.z * ${tileCo4}u;
   let co0 = (co4Base + lz) * 4u;
 
   let b0 = select(0.0, bias[co0 + 0u], co0 + 0u < p.Cout);
@@ -848,7 +854,7 @@ fn main(
   let coutVec4 = p.Cout >> 2u;
 
   for (var ciBase = 0u; ciBase < p.Cin; ciBase += 16u) {
-    for (var idx = tid; idx < 128u; idx += 96u) {
+    for (var idx = tid; idx < 128u; idx += ${wgThreads}u) {
       let lci = idx >> 3u;
       let lih = (idx >> 2u) & 1u;
       let liw4 = idx & 3u;
@@ -862,9 +868,9 @@ fn main(
       wg_x[idx] = xv;
     }
 
-    for (var idx = tid; idx < 768u; idx += 96u) {
-      let ck = idx / 12u;
-      let co4 = idx - ck * 12u;
+    for (var idx = tid; idx < ${wUpSize}u; idx += ${wgThreads}u) {
+      let ck = idx / ${tileCo4}u;
+      let co4 = idx - ck * ${tileCo4}u;
       let lci = ck >> 2u;
       let k = ck & 3u;
       let gci = ciBase + lci;
@@ -888,21 +894,21 @@ fn main(
     }
     for (var lci = 0u; lci < 16u; lci++) {
       let xv = wg_x[lci * 8u + ly * 4u + lx];
-      let wb = lci * 48u + lz;
+      let wb = lci * ${w2x2CiStride}u + lz;
 
       let w0 = wg_w[wb + 0u];
       ${useF16 ? "t" : "a"}00 = fma(xv, ${V4}(w0.x), ${useF16 ? "t" : "a"}00); ${useF16 ? "t" : "a"}10 = fma(xv, ${V4}(w0.y), ${useF16 ? "t" : "a"}10);
       ${useF16 ? "t" : "a"}20 = fma(xv, ${V4}(w0.z), ${useF16 ? "t" : "a"}20); ${useF16 ? "t" : "a"}30 = fma(xv, ${V4}(w0.w), ${useF16 ? "t" : "a"}30);
 
-      let w1 = wg_w[wb + 12u];
+      let w1 = wg_w[wb + ${tileCo4}u];
       ${useF16 ? "t" : "a"}01 = fma(xv, ${V4}(w1.x), ${useF16 ? "t" : "a"}01); ${useF16 ? "t" : "a"}11 = fma(xv, ${V4}(w1.y), ${useF16 ? "t" : "a"}11);
       ${useF16 ? "t" : "a"}21 = fma(xv, ${V4}(w1.z), ${useF16 ? "t" : "a"}21); ${useF16 ? "t" : "a"}31 = fma(xv, ${V4}(w1.w), ${useF16 ? "t" : "a"}31);
 
-      let w2 = wg_w[wb + 24u];
+      let w2 = wg_w[wb + ${2 * tileCo4}u];
       ${useF16 ? "t" : "a"}02 = fma(xv, ${V4}(w2.x), ${useF16 ? "t" : "a"}02); ${useF16 ? "t" : "a"}12 = fma(xv, ${V4}(w2.y), ${useF16 ? "t" : "a"}12);
       ${useF16 ? "t" : "a"}22 = fma(xv, ${V4}(w2.z), ${useF16 ? "t" : "a"}22); ${useF16 ? "t" : "a"}32 = fma(xv, ${V4}(w2.w), ${useF16 ? "t" : "a"}32);
 
-      let w3 = wg_w[wb + 36u];
+      let w3 = wg_w[wb + ${3 * tileCo4}u];
       ${useF16 ? "t" : "a"}03 = fma(xv, ${V4}(w3.x), ${useF16 ? "t" : "a"}03); ${useF16 ? "t" : "a"}13 = fma(xv, ${V4}(w3.y), ${useF16 ? "t" : "a"}13);
       ${useF16 ? "t" : "a"}23 = fma(xv, ${V4}(w3.z), ${useF16 ? "t" : "a"}23); ${useF16 ? "t" : "a"}33 = fma(xv, ${V4}(w3.w), ${useF16 ? "t" : "a"}33);
     }
@@ -975,12 +981,12 @@ fn main(
 }
 `;
 
-  // Shader 5: Vectorized 8x8 TDF GEMM ([C*T, Fin] x [Fin, Fout]) + ChannelBN + ReLU (+ optional In-Place Residual)
-  // Workgroup: 8x8 = 64 threads -> BM=64 x BN=64 x BK=16 tile, 8x8 register block per thread!
+  // Shader 5: Vectorized TDF GEMM ([C*T, Fin] x [Fin, Fout]) + ChannelBN + ReLU (+ optional In-Place Residual)
+  // Desktop: 8x8 = 64 threads -> BM=64 x BN=64 x BK=16 tile, 8x8 register block per thread.
+  // Mobile: 8x16 = 128 threads -> BM=64 x BN=64 x BK=16 tile, 4x8 register block (~48 regs/thread)
+  // to eliminate register spilling on PowerVR/Mali/Adreno while keeping 100% coalesced parallel A/B loads!
   // Both wg_a (transposed [16 k][16 m4]) and wg_b ([16 k][16 n4]) are `array<vec4<S>, 256>` ->
-  // ONLY 4,096 B (f16) / 8,192 B (f32) smem <= 16,384 B, 16 FMAs per smem load, zero bank conflicts!
-  // Uses tile-flushed f32 accumulators + f32 BN/residual epilogue when useF16=true to preserve
-  // full precision across long Fin=3072 reductions and extreme BN scales!
+  // ONLY 4,096 B (f16) / 8,192 B (f32) smem <= 16,384 B, zero bank conflicts!
   const makeTdfMatmul = (withResidual: boolean) => {
     const emitRowStore = (r: number, c0: string, c1: string) => {
       const add0 = withResidual ? ` + vec4<f32>(${readV4("y_buf", "o")})` : "";
@@ -998,6 +1004,123 @@ fn main(
     }
   }`;
     };
+
+    if (isMobile) {
+      const innerTileMob = useF16
+        ? `
+    var t00 = vec4<f16>(0.0h); var t01 = vec4<f16>(0.0h); var t10 = vec4<f16>(0.0h); var t11 = vec4<f16>(0.0h);
+    var t20 = vec4<f16>(0.0h); var t21 = vec4<f16>(0.0h); var t30 = vec4<f16>(0.0h); var t31 = vec4<f16>(0.0h);
+    for (var kk = 0u; kk < 16u; kk++) {
+      let a0 = wg_a[kk * 16u + ly];
+      let b0 = wg_b[kk * 16u + bOff];
+      let b1 = wg_b[kk * 16u + bOff + 1u];
+      t00 = fma(vec4<f16>(a0.x), b0, t00); t01 = fma(vec4<f16>(a0.x), b1, t01);
+      t10 = fma(vec4<f16>(a0.y), b0, t10); t11 = fma(vec4<f16>(a0.y), b1, t11);
+      t20 = fma(vec4<f16>(a0.z), b0, t20); t21 = fma(vec4<f16>(a0.z), b1, t21);
+      t30 = fma(vec4<f16>(a0.w), b0, t30); t31 = fma(vec4<f16>(a0.w), b1, t31);
+    }
+    c00 += vec4<f32>(t00); c01 += vec4<f32>(t01); c10 += vec4<f32>(t10); c11 += vec4<f32>(t11);
+    c20 += vec4<f32>(t20); c21 += vec4<f32>(t21); c30 += vec4<f32>(t30); c31 += vec4<f32>(t31);`
+        : `
+    for (var kk = 0u; kk < 16u; kk++) {
+      let a0 = wg_a[kk * 16u + ly];
+      let b0 = wg_b[kk * 16u + bOff];
+      let b1 = wg_b[kk * 16u + bOff + 1u];
+      c00 = fma(vec4<f32>(a0.x), b0, c00); c01 = fma(vec4<f32>(a0.x), b1, c01);
+      c10 = fma(vec4<f32>(a0.y), b0, c10); c11 = fma(vec4<f32>(a0.y), b1, c11);
+      c20 = fma(vec4<f32>(a0.z), b0, c20); c21 = fma(vec4<f32>(a0.z), b1, c21);
+      c30 = fma(vec4<f32>(a0.w), b0, c30); c31 = fma(vec4<f32>(a0.w), b1, c31);
+    }`;
+
+      return /* wgsl */ `${hdr}
+struct Params { C: u32, T: u32, Fin: u32, Fout: u32 }
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x_buf: ${bufType};
+@group(0) @binding(2) var<storage, read> w_buf: ${bufType};
+@group(0) @binding(3) var<storage, read> bn_ss: array<vec2<f32>>;
+@group(0) @binding(4) var<storage, read_write> y_buf: ${bufType};
+
+var<workgroup> wg_a: array<${V4}, 256>; // [16 k][16 m4] transposed
+var<workgroup> wg_b: array<${V4}, 256>; // [16 k][16 n4]
+
+@compute @workgroup_size(8, 16, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_index) tid: u32,
+) {
+  let lx = lid.x;
+  let ly = lid.y;
+  let nBase = wid.x * 64u;
+  let mBase = wid.y * 64u;
+  let M = p.C * p.T;
+  let finVec4 = p.Fin >> 2u;
+  let foutVec4 = p.Fout >> 2u;
+
+  var c00 = vec4<f32>(0.0); var c01 = vec4<f32>(0.0); var c10 = vec4<f32>(0.0); var c11 = vec4<f32>(0.0);
+  var c20 = vec4<f32>(0.0); var c21 = vec4<f32>(0.0); var c30 = vec4<f32>(0.0); var c31 = vec4<f32>(0.0);
+
+  let m4 = tid >> 2u;
+  let k4 = tid & 3u;
+  let gmLoad0 = mBase + m4 * 4u;
+  let k0 = k4 * 4u;
+  let btid = tid & 63u;
+
+  for (var kBase = 0u; kBase < p.Fin; kBase += 16u) {
+    if (tid < 64u) {
+      let gk4 = (kBase >> 2u) + k4;
+      var r0 = ${Z4}; var r1 = ${Z4}; var r2 = ${Z4}; var r3 = ${Z4};
+      if (gk4 < finVec4) {
+        if (gmLoad0 + 0u < M) { r0 = ${readV4("x_buf", "(gmLoad0 + 0u) * finVec4 + gk4")}; }
+        if (gmLoad0 + 1u < M) { r1 = ${readV4("x_buf", "(gmLoad0 + 1u) * finVec4 + gk4")}; }
+        if (gmLoad0 + 2u < M) { r2 = ${readV4("x_buf", "(gmLoad0 + 2u) * finVec4 + gk4")}; }
+        if (gmLoad0 + 3u < M) { r3 = ${readV4("x_buf", "(gmLoad0 + 3u) * finVec4 + gk4")}; }
+      }
+      wg_a[(k0 + 0u) * 16u + m4] = ${V4}(r0.x, r1.x, r2.x, r3.x);
+      wg_a[(k0 + 1u) * 16u + m4] = ${V4}(r0.y, r1.y, r2.y, r3.y);
+      wg_a[(k0 + 2u) * 16u + m4] = ${V4}(r0.z, r1.z, r2.z, r3.z);
+      wg_a[(k0 + 3u) * 16u + m4] = ${V4}(r0.w, r1.w, r2.w, r3.w);
+    } else {
+      for (var i = 0u; i < 4u; i++) {
+        let idx = btid + i * 64u;
+        let lk = idx >> 4u;
+        let ln4 = idx & 15u;
+        let bk = kBase + lk;
+        let gn4Load = (nBase >> 2u) + ln4;
+        var bv = ${Z4};
+        if (bk < p.Fin && gn4Load < foutVec4) {
+          bv = ${readV4("w_buf", "bk * foutVec4 + gn4Load")};
+        }
+        wg_b[idx] = bv;
+      }
+    }
+
+    workgroupBarrier();
+
+    let bOff = lx * 2u;
+${innerTileMob}
+
+    workgroupBarrier();
+  }
+
+  let gn4 = (nBase >> 2u) + lx * 2u;
+  if (gn4 >= foutVec4) { return; }
+  let has1 = (gn4 + 1u) < foutVec4;
+  let gm0 = mBase + ly * 4u;
+  if (gm0 >= M) { return; }
+
+  // All stages have T in {256, 128, 64, 32, 16, 8} (% 4 == 0), so all 4 rows share channel c!
+  let ss = bn_ss[gm0 / p.T];
+  let sc = vec4<f32>(ss.x);
+  let sh = vec4<f32>(ss.y);
+  let z4f = vec4<f32>(0.0);
+${emitRowStore(0, "c00", "c01")}
+${emitRowStore(1, "c10", "c11")}
+${emitRowStore(2, "c20", "c21")}
+${emitRowStore(3, "c30", "c31")}
+}
+`;
+    }
 
     const innerTile = useF16
       ? `
@@ -1278,7 +1401,16 @@ export class UmdxWebGpuRunner {
     customBatchGmacBudget?: number,
   ): void {
     const d = this.device;
-    const shaders = buildShaders(this.useF16, this.isMobile);
+    const {
+      dimF: F0,
+      dimT: T0,
+      baseCh,
+      numStages,
+      tdfBottleneckDiv,
+    } = this.cfg;
+    const tileCo4 = baseCh % 32 === 0 ? 8 : 12;
+    const tileCo = tileCo4 * 4;
+    const shaders = buildShaders(this.useF16, this.isMobile, tileCo4);
     const mkPipe = (code: string) =>
       d.createComputePipeline({
         layout: "auto",
@@ -1293,14 +1425,7 @@ export class UmdxWebGpuRunner {
     const pTdfNoRes = mkPipe(shaders.tdfMatmulNoRes);
     const pTdfRes = mkPipe(shaders.tdfMatmulRes);
 
-    const {
-      dimF: F0,
-      dimT: T0,
-      baseCh,
-      numStages,
-      tdfBottleneckDiv,
-    } = this.cfg;
-    const ioBytes = 4 * F0 * T0 * 4; // 12.58 MB f32
+    const ioBytes = 4 * F0 * T0 * 4; // 12.58 MB (3072) or 8.39 MB (2048) f32
     const maxStageElems = baseCh * T0 * F0; // 37.75M elems -> 75.50 MB packed-f16
     const maxStageBytes = maxStageElems * 2;
     const maxTdfBytes = (maxStageElems / tdfBottleneckDiv) * 2; // 9.44 MB
@@ -1384,7 +1509,7 @@ export class UmdxWebGpuRunner {
           ]),
           gx: Math.ceil(F / 32),
           gy: Math.ceil(T / (this.isMobile ? 2 : 4)),
-          gz: Math.ceil(C / 48),
+          gz: Math.ceil(C / tileCo),
           gmacs: convGmacs,
         });
         [src, dst] = [dst, src];
@@ -1448,7 +1573,7 @@ export class UmdxWebGpuRunner {
         ]),
         gx: Math.ceil(Fnext / 32),
         gy: Math.ceil(Tnext / 2),
-        gz: Math.ceil(Cnext / 48),
+        gz: Math.ceil(Cnext / tileCo),
         gmacs: (C * Cnext * 4 * Tnext * Fnext) / 1e9,
       });
     }
@@ -1487,7 +1612,7 @@ export class UmdxWebGpuRunner {
         ]),
         gx: Math.ceil(Fin / 16),
         gy: Math.ceil(Tin / 2),
-        gz: Math.ceil(Cout / 48),
+        gz: Math.ceil(Cout / tileCo),
         gmacs: (Cin * Cout * 4 * Tin * Fin) / 1e9,
       });
 
@@ -1524,7 +1649,7 @@ export class UmdxWebGpuRunner {
       customBatchGmacBudget !== undefined
         ? customBatchGmacBudget
         : this.isMobile
-          ? 70
+          ? 60
           : 130;
     const batchGmacs: number[] = [];
     if (budget <= 0) {
@@ -1535,7 +1660,7 @@ export class UmdxWebGpuRunner {
     } else {
       let cur: PlannedDispatch[] = [];
       let curGmacs = 0;
-      const maxDispatchesPerBatch = this.isMobile ? 16 : 24;
+      const maxDispatchesPerBatch = this.isMobile ? 36 : 68;
       for (const step of this.dispatches) {
         if (
           cur.length > 0 &&

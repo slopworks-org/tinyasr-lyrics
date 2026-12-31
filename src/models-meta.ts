@@ -1,6 +1,6 @@
 import { getLocale, t, type Locale } from "./i18n";
 
-export type SeparationPresetId = "voc_ft_u2";
+export type SeparationPresetId = "mdx1_9703_u1";
 
 export interface SeparationModelOption {
   id: SeparationPresetId;
@@ -9,7 +9,7 @@ export interface SeparationModelOption {
   expectedMb: number;
 }
 
-export const DEFAULT_SEPARATION_MODEL: SeparationPresetId = "voc_ft_u2";
+export const DEFAULT_SEPARATION_MODEL: SeparationPresetId = "mdx1_9703_u1";
 
 export function resolveAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\/+/, "");
@@ -23,10 +23,10 @@ export function resolveAssetUrl(relPath: string): string {
 }
 
 export const SEPARATION_MODEL: SeparationModelOption = {
-  id: "voc_ft_u2",
-  label: "UVR MDX-Net Voc FT (UMDX)",
-  umdxUrl: "models/voc_ft_u2.umdx.gz",
-  expectedMb: 4.31,
+  id: "mdx1_9703_u1",
+  label: "UVR MDX-Net 1 9703 (UMDX)",
+  umdxUrl: "models/mdx1_9703_u1.umdx.gz",
+  expectedMb: 5.04,
 };
 
 export function getLanguageChoices(

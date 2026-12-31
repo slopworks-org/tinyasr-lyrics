@@ -22,9 +22,9 @@ export const MODEL_ASSETS: ModelAsset[] = [
     sha256: "6f5b73543851ef6f4e6a44eb0f9f29c918aa5e19c2036e7f0d133ea9a058e5a5",
   },
   {
-    dest: "public/models/voc_ft_u2.umdx.gz",
-    file: "voc_ft_u2.umdx.gz",
-    sha256: "2636e93e6c143fb6416296119679a0448a7d3aa33a6daca6dcaabcb6df603952",
+    dest: "public/models/mdx1_9703_u1.umdx.gz",
+    file: "mdx1_9703_u1.umdx.gz",
+    sha256: "f847edb44d51d5c44634bec0986d44d5ac75bcd04a160142e0425e388426cd35",
   },
   {
     dest: "public/tinyasr/tinyasr-relaxed.oz.wasm",
