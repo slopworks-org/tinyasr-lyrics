@@ -1,28 +1,19 @@
 # TinyASR Lyrics
 
-Client-side browser app for generating word-level lyric timestamps (`.lrc`, enhanced `.lrc`, `.srt`) from audio files. Everything runs locally in the browser (~25 MB total static assets, no backend):
+Browser LRC generator for line- and word-level lyrics sync: **[lyrics.slopworks.org](https://lyrics.slopworks.org/)**
 
-- **Vocal separation:** quantized `UVR-MDX-NET-Voc_FT` (`4.3 MB`) running off-thread in a Web Worker via custom tiled WebGPU WGSL shaders, with an automatic Band-Pass fallback when WebGPU is unavailable.
-- **Speech recognition & timing:** ultra-compressed multilingual TinyASR (`20.3 MB`, English / Russian / Ukrainian) running in single-threaded WASM SIMD with optional two-pass guided decoding when lyrics are provided.
-- **Auto lyrics lookup:** reads embedded audio tags (ID3v2/v1, MP4/M4A, FLAC, OGG) or filename + duration and fetches plain lyrics from [LRCLIB](https://lrclib.net) directly from the browser, with manual search and fallback to fully offline mode.
+Drop an audio file (MP3, M4A, FLAC, WAV, OGG) and get standard `.lrc`, word-timed enhanced `.lrc`, or `.srt` subtitles right on your device, with no backend and no audio uploads. It reads embedded tags or the filename and track length to look up plain lyrics on [LRCLIB](https://lrclib.net); you can also search LRCLIB, paste or load your own text, or transcribe straight from the vocals.
 
-Live site: **https://lyrics.slopworks.org/**
+Everything runs client-side in Web Workers. Custom WebGPU WGSL shaders handle vocal separation with a quantized 4.3 MB `UVR-MDX-NET-Voc_FT` model (falling back to a band-pass filter without WebGPU), while TinyASR (20.3 MB) runs speech recognition in WebAssembly SIMD to timestamp every word in English, Russian, or Ukrainian. When lyrics are provided, a second pass aligns them directly to the vocals. Play the track back with a live word cursor, nudge the timing offset if needed, and export.
 
 ## Development
 
-Requires [Bun](https://bun.sh) `>= 1.5.0`. Model and WASM binaries are stored in the [`models-v1`](https://github.com/slopworks-org/tinyasr-lyrics/releases/tag/models-v1) GitHub Release and downloaded automatically with SHA-256 verification on `bun run dev` (or explicitly via `bun run fetch:models`).
+Needs [Bun](https://bun.sh) 1.5+. Model weights and WASM binaries (~26 MB) live in the [`models-v1`](https://github.com/slopworks-org/tinyasr-lyrics/releases/tag/models-v1) release rather than Git; `bun run dev` fetches and verifies them on first run.
 
 ```bash
 bun install
-bun run dev
-```
-
-Run the full check gate (typecheck, lint, format check, unused code, tests) and production build:
-
-```bash
-bun run check
-bun run fetch:models
-bun run build -- --require-models
+bun run dev     # http://127.0.0.1:5173
+bun run check   # typecheck, lint, format, knip, tests
 ```
 
 ## License

@@ -3,7 +3,77 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>TinyASR Lyrics</title>
+    <title>TinyASR Lyrics — Browser LRC &amp; Word-Level Lyrics Sync</title>
+    <meta
+      name="description"
+      content="Sync lyrics (.lrc, enhanced LRC, .srt) right in your browser. Local WebGPU vocal separation, WASM speech recognition (EN/RU/UK), LRCLIB, and no audio uploads."
+    />
+    <meta name="theme-color" content="#f6f6f4" />
+    <link rel="canonical" href="https://lyrics.slopworks.org/" />
+    <link rel="describedby" href="https://lyrics.slopworks.org/llms.txt" />
+    <link rel="author" href="https://github.com/slopworks-org" />
+    <link rel="icon" href="./public/favicon.svg" type="image/svg+xml" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://lyrics.slopworks.org/" />
+    <meta property="og:site_name" content="Slopworks" />
+    <meta
+      property="og:title"
+      content="TinyASR Lyrics — Browser LRC &amp; Word-Level Lyrics Sync"
+    />
+    <meta
+      property="og:description"
+      content="Sync lyrics (.lrc, enhanced LRC, .srt) in your browser with WebGPU vocal separation, TinyASR in WebAssembly (EN/RU/UK), and LRCLIB. No backend, no audio uploads."
+    />
+    <meta property="og:image" content="https://lyrics.slopworks.org/og.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="TinyASR Lyrics preview showing a word-level synced lyric line running locally in WebGPU."
+    />
+    <meta property="og:locale" content="en_US" />
+    <meta property="og:locale:alternate" content="ru_RU" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta
+      name="twitter:title"
+      content="TinyASR Lyrics — Browser LRC &amp; Word-Level Lyrics Sync"
+    />
+    <meta
+      name="twitter:description"
+      content="Client-side LRC &amp; SRT generator with WebGPU vocal separation, TinyASR in WebAssembly (EN/RU/UK), and LRCLIB lookup. No audio uploads."
+    />
+    <meta name="twitter:image" content="https://lyrics.slopworks.org/og.png" />
+    <meta
+      name="twitter:image:alt"
+      content="TinyASR Lyrics preview showing a word-level synced lyric line running locally in WebGPU."
+    />
+
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "WebApplication",
+        "name": "TinyASR Lyrics",
+        "url": "https://lyrics.slopworks.org/",
+        "description": "Client-side browser LRC generator for line- and word-level synced lyrics (.lrc, enhanced LRC, .srt) using WebGPU vocal separation, TinyASR in WebAssembly, and LRCLIB.",
+        "applicationCategory": "MultimediaApplication",
+        "operatingSystem": "Any",
+        "isAccessibleForFree": true,
+        "inLanguage": ["en", "ru", "uk"],
+        "license": "https://www.gnu.org/licenses/agpl-3.0.html",
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Organization",
+          "name": "Slopworks",
+          "url": "https://slopworks.org/"
+        }
+      }
+    </script>
     <link rel="stylesheet" href="./src/style.css" />
   </head>
   <body>
@@ -310,6 +380,34 @@
           </div>
         </section>
       </main>
+
+      <footer class="site-footer">
+        <p data-i18n="footerNote">
+          Runs in your browser on WebGPU and WebAssembly. Audio never leaves
+          your device.
+        </p>
+        <nav class="footer-links" aria-label="Links">
+          <a
+            href="https://github.com/slopworks-org/tinyasr-lyrics"
+            target="_blank"
+            rel="noopener noreferrer"
+            >GitHub</a
+          >
+          <a
+            href="https://slopworks.org/"
+            target="_blank"
+            rel="noopener noreferrer"
+            >Slopworks</a
+          >
+        </nav>
+      </footer>
+
+      <noscript>
+        <p class="noscript-note">
+          TinyASR Lyrics requires JavaScript and WebAssembly to process audio
+          locally in your browser.
+        </p>
+      </noscript>
     </div>
 
     <script type="module" src="./src/main.ts"></script>
