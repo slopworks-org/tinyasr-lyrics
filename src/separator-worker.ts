@@ -9,6 +9,14 @@
  */
 
 import { PffftSTFT, SeparationStage } from "web-audio-separation";
+import {
+  formatFetchError,
+  formatSepDemixing,
+  formatSepLoadingModel,
+  formatSepLoadingProgress,
+  t,
+  type Locale,
+} from "./i18n";
 import { buildFoldedGpuWeights, unpackUmdxTensors } from "./umdx-unpack";
 import {
   UmdxWebGpuRunner,
@@ -35,6 +43,7 @@ const AMP_THRESHOLD = 0.6;
 export interface SeparatorWorkerRequest {
   type: "separate";
   id: number;
+  locale: Locale;
   modelUrl: string;
   expectedMb: number;
   sizeLabel: string;
@@ -79,6 +88,7 @@ let inflightDownload: Promise<ArrayBuffer> | null = null;
 async function fetchUmdxCached(
   url: string,
   expectedMb: number,
+  locale: Locale,
   onProgress?: (fraction: number, loadedMb: number, totalMb: number) => void,
 ): Promise<ArrayBuffer> {
   let cache: Cache | undefined;
@@ -100,8 +110,7 @@ async function fetchUmdxCached(
   if (!inflightDownload) {
     inflightDownload = (async () => {
       const res = await fetch(url);
-      if (!res.ok)
-        throw new Error(`Не удалось загрузить ${url} (HTTP ${res.status})`);
+      if (!res.ok) throw new Error(formatFetchError(url, res.status, locale));
       const total =
         Number(res.headers.get("content-length")) || expectedMb * 1e6;
       if (!res.body) {
@@ -221,19 +230,20 @@ async function ensureEngine(req: SeparatorWorkerRequest): Promise<{
     id: req.id,
     stage: SeparationStage.LoadingModel,
     fraction: 0.05,
-    message: `Загрузка модели (${req.sizeLabel})…`,
+    message: formatSepLoadingModel(req.sizeLabel, req.locale),
   });
 
   const compressed = await fetchUmdxCached(
     req.modelUrl,
     req.expectedMb,
+    req.locale,
     (frac, loadedMb, totalMb) => {
       send({
         type: "progress",
         id: req.id,
         stage: SeparationStage.LoadingModel,
         fraction: frac * 0.65,
-        message: `Загрузка модели: ${loadedMb.toFixed(1)} / ${totalMb.toFixed(1)} МБ`,
+        message: formatSepLoadingProgress(loadedMb, totalMb, req.locale),
       });
     },
   );
@@ -243,7 +253,7 @@ async function ensureEngine(req: SeparatorWorkerRequest): Promise<{
     id: req.id,
     stage: SeparationStage.LoadingModel,
     fraction: 0.75,
-    message: "Подготовка WebGPU-графа…",
+    message: t("sepPreparingGraph", req.locale),
   });
 
   const tensors = await unpackUmdxTensors(compressed);
@@ -276,7 +286,7 @@ async function ensureEngine(req: SeparatorWorkerRequest): Promise<{
     id: req.id,
     stage: SeparationStage.LoadingModel,
     fraction: 1,
-    message: "Модель готова (WebGPU)",
+    message: t("sepModelReady", req.locale),
   });
 
   return { runner, stft: cachedStft };
@@ -374,7 +384,7 @@ async function handleSeparate(req: SeparatorWorkerRequest): Promise<void> {
       fraction,
       chunk: doneChunks,
       totalChunks,
-      message: `Выделение вокала… ${pct}% (${doneChunks}/${totalChunks})`,
+      message: formatSepDemixing(pct, doneChunks, totalChunks, req.locale),
     });
   }
 

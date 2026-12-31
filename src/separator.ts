@@ -1,4 +1,5 @@
 import { SeparationStage } from "web-audio-separation";
+import { formatMb, getLocale, t } from "./i18n";
 import {
   DEFAULT_SEPARATION_MODEL,
   resolveAssetUrl,
@@ -138,11 +139,12 @@ export async function separateAudioFile(
   const t0 = performance.now();
   const hasWebGpu = await detectWebGpuSupport();
 
+  const locale = getLocale();
   const makeBandpassFallback = (durationSec: number): SeparationResult => {
     onProgress({
       stage: SeparationStage.WritingOutput,
       fraction: 1,
-      message: "WebGPU недоступен — фильтр Band-Pass",
+      message: t("sepBandpassFallback", locale),
     });
     return {
       originalFile: file,
@@ -208,9 +210,7 @@ export async function separateAudioFile(
 
         const onError = (ev: ErrorEvent) => {
           cleanup();
-          const err = new Error(
-            ev.message || "Ошибка Web Worker при разделении вокала",
-          );
+          const err = new Error(ev.message || t("sepWorkerError", locale));
           (err as Error & { webgpuUnavailable?: boolean }).webgpuUnavailable =
             true;
           reject(err);
@@ -222,9 +222,10 @@ export async function separateAudioFile(
         const req: SeparatorWorkerRequest = {
           type: "separate",
           id,
+          locale,
           modelUrl,
           expectedMb: SEPARATION_MODEL.expectedMb,
-          sizeLabel: SEPARATION_MODEL.sizeLabel,
+          sizeLabel: formatMb(SEPARATION_MODEL.expectedMb, locale),
           left,
           right,
           sampleRate,

@@ -1,9 +1,10 @@
+import { getLocale, t, type Locale } from "./i18n";
+
 export type SeparationPresetId = "voc_ft_u2";
 
 export interface SeparationModelOption {
   id: SeparationPresetId;
   label: string;
-  sizeLabel: string;
   umdxUrl: string;
   expectedMb: number;
 }
@@ -24,28 +25,35 @@ export function resolveAssetUrl(relPath: string): string {
 export const SEPARATION_MODEL: SeparationModelOption = {
   id: "voc_ft_u2",
   label: "UVR MDX-Net Voc FT (UMDX)",
-  sizeLabel: "4.3 МБ",
   umdxUrl: "models/voc_ft_u2.umdx.gz",
   expectedMb: 4.31,
 };
 
-export const LANGUAGE_CHOICES: {
-  value: string;
-  label: string;
-  langCode?: "ru" | "en" | "uk";
-}[] = [
-  { value: "auto", label: "Авто (по тексту / Русский)" },
-  { value: "ru", label: "Русский", langCode: "ru" },
-  { value: "en", label: "English", langCode: "en" },
-  { value: "uk", label: "Українська", langCode: "uk" },
-];
+export function getLanguageChoices(
+  locale: Locale = getLocale(),
+): { value: string; label: string; langCode?: "ru" | "en" | "uk" }[] {
+  if (locale === "ru") {
+    return [
+      { value: "auto", label: t("langAuto", locale) },
+      { value: "ru", label: t("langRu", locale), langCode: "ru" },
+      { value: "en", label: t("langEn", locale), langCode: "en" },
+      { value: "uk", label: t("langUk", locale), langCode: "uk" },
+    ];
+  }
+  return [
+    { value: "auto", label: t("langAuto", locale) },
+    { value: "en", label: t("langEn", locale), langCode: "en" },
+    { value: "ru", label: t("langRu", locale), langCode: "ru" },
+    { value: "uk", label: t("langUk", locale), langCode: "uk" },
+  ];
+}
 
-const LANG_DISPLAY: Record<string, string> = {
-  ru: "Русский",
-  en: "English",
-  uk: "Українська",
-};
-
-export function displayLangName(code: string): string {
-  return LANG_DISPLAY[code] || code.toUpperCase();
+export function displayLangName(
+  code: string,
+  locale: Locale = getLocale(),
+): string {
+  if (code === "en") return t("langEn", locale);
+  if (code === "ru") return t("langRu", locale);
+  if (code === "uk") return t("langUk", locale);
+  return code.toUpperCase();
 }
