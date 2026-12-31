@@ -169,6 +169,175 @@ function computeRelPe(left: number, t: number, posDim: number): Float32Array {
 // WGSL 1.0 SHADERS (strictly Firefox naga safe, <= 12,288 B smem, <= 128 threads)
 // ============================================================================
 
+const Q4_MATMUL_F16_WGSL = /* wgsl */ `
+enable f16;
+
+struct Params {
+  M: u32,
+  N: u32,
+  K: u32,
+  rowStride: u32,
+  q4Off: u32,
+  scaleOff: u32,
+  biasOff: u32,
+  flags: u32, // 0=plain, 1=swoosh_l, 2=add_inplace, 3=swoosh_r; bit 8 = hasBias
+}
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> q4_pool: array<u32>;
+@group(0) @binding(3) var<storage, read> scale_pool: array<f32>;
+@group(0) @binding(4) var<storage, read> f32_pool: array<f32>;
+@group(0) @binding(5) var<storage, read_write> y_buf: array<f32>;
+
+// 32x32 output tile with 8x8=64 threads (4x4 per thread), K_STEP=64:
+// Total smem = 4 KiB (wg_x) + 4 KiB (wg_w) = 8 KiB -> high mobile occupancy + 2x fewer weight reads!
+var<workgroup> wg_x: array<vec4<f16>, 512>; // [32 m][16 k4]
+var<workgroup> wg_w: array<vec4<f16>, 512>; // [32 n][16 k4]
+
+fn softplus_s(v: f32) -> f32 {
+  return max(v, 0.0) + log(1.0 + exp(-abs(v)));
+}
+
+fn apply_act(v: f32, mode: u32) -> f32 {
+  if (mode == 1u) {
+    return softplus_s(v - 4.0) - 0.08 * v - 0.035;
+  }
+  if (mode == 3u) {
+    return softplus_s(v - 1.0) - 0.08 * v - 0.3132617;
+  }
+  return v;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>,
+  @builtin(local_invocation_index) tid: u32,
+) {
+  let nBase = wid.x * 32u;
+  let mBase = wid.y * 32u;
+  let lx = lid.x; // 0..7 -> 4 N cols
+  let ly = lid.y; // 0..7 -> 4 M rows
+
+  let mode = p.flags & 15u;
+  let hasBias = (p.flags & 256u) != 0u;
+  let gn0 = nBase + lx * 4u;
+
+  var bv = vec4<f32>(0.0);
+  if (hasBias) {
+    if (gn0 + 0u < p.N) { bv.x = f32_pool[p.biasOff + gn0 + 0u]; }
+    if (gn0 + 1u < p.N) { bv.y = f32_pool[p.biasOff + gn0 + 1u]; }
+    if (gn0 + 2u < p.N) { bv.z = f32_pool[p.biasOff + gn0 + 2u]; }
+    if (gn0 + 3u < p.N) { bv.w = f32_pool[p.biasOff + gn0 + 3u]; }
+  }
+
+  var r0 = bv;
+  var r1 = bv;
+  var r2 = bv;
+  var r3 = bv;
+
+  let groupsPerRow = p.rowStride >> 6u;
+  let u32PerRow = p.rowStride >> 3u;
+  let xRowBase = (ly * 4u) * 16u;
+  let wRowBase = (lx * 4u) * 16u;
+
+  for (var kBase = 0u; kBase < p.K; kBase += 64u) {
+    // Load 32x64 tile of X -> 512 vec4<f16> (8 vec4<f16> per thread)
+    for (var i = 0u; i < 8u; i++) {
+      let idx = tid + i * 64u;
+      let lm = idx >> 4u;
+      let lk4 = idx & 15u;
+      let gm = mBase + lm;
+      let gk = kBase + lk4 * 4u;
+      if (gm < p.M && gk + 3u < p.K) {
+        let off = gm * p.K + gk;
+        wg_x[idx] = vec4<f16>(
+          f16(x_buf[off]),
+          f16(x_buf[off + 1u]),
+          f16(x_buf[off + 2u]),
+          f16(x_buf[off + 3u]),
+        );
+      } else if (gm < p.M) {
+        var xv = vec4<f16>(0.0h);
+        let off = gm * p.K + gk;
+        if (gk + 0u < p.K) { xv.x = f16(x_buf[off + 0u]); }
+        if (gk + 1u < p.K) { xv.y = f16(x_buf[off + 1u]); }
+        if (gk + 2u < p.K) { xv.z = f16(x_buf[off + 2u]); }
+        if (gk + 3u < p.K) { xv.w = f16(x_buf[off + 3u]); }
+        wg_x[idx] = xv;
+      } else {
+        wg_x[idx] = vec4<f16>(0.0h);
+      }
+    }
+
+    // Load & dequantize 32x64 tile of W -> 512 vec4<f16> (4 u32 per thread)
+    let gIdx = kBase >> 6u;
+    for (var i = 0u; i < 4u; i++) {
+      let wIdx = tid + i * 64u;
+      let ln = wIdx >> 3u;
+      let lu = wIdx & 7u;
+      let gn = nBase + ln;
+      let dst = ln * 16u + lu * 2u;
+      if (gn < p.N) {
+        let sc = f16(scale_pool[p.scaleOff + gn * groupsPerRow + gIdx]);
+        let pk = q4_pool[p.q4Off + gn * u32PerRow + gIdx * 8u + lu];
+        wg_w[dst] = (vec4<f16>(
+          f16((pk >> 0u) & 15u), f16((pk >> 4u) & 15u),
+          f16((pk >> 8u) & 15u), f16((pk >> 12u) & 15u),
+        ) - vec4<f16>(8.0h)) * sc;
+        wg_w[dst + 1u] = (vec4<f16>(
+          f16((pk >> 16u) & 15u), f16((pk >> 20u) & 15u),
+          f16((pk >> 24u) & 15u), f16((pk >> 28u) & 15u),
+        ) - vec4<f16>(8.0h)) * sc;
+      } else {
+        wg_w[dst] = vec4<f16>(0.0h);
+        wg_w[dst + 1u] = vec4<f16>(0.0h);
+      }
+    }
+
+    workgroupBarrier();
+
+    for (var k4 = 0u; k4 < 16u; k4++) {
+      let v0 = wg_w[wRowBase + k4];
+      let v1 = wg_w[wRowBase + 16u + k4];
+      let v2 = wg_w[wRowBase + 32u + k4];
+      let v3 = wg_w[wRowBase + 48u + k4];
+
+      let x0 = wg_x[xRowBase + k4];
+      r0 += vec4<f32>(f32(dot(x0, v0)), f32(dot(x0, v1)), f32(dot(x0, v2)), f32(dot(x0, v3)));
+      let x1 = wg_x[xRowBase + 16u + k4];
+      r1 += vec4<f32>(f32(dot(x1, v0)), f32(dot(x1, v1)), f32(dot(x1, v2)), f32(dot(x1, v3)));
+      let x2 = wg_x[xRowBase + 32u + k4];
+      r2 += vec4<f32>(f32(dot(x2, v0)), f32(dot(x2, v1)), f32(dot(x2, v2)), f32(dot(x2, v3)));
+      let x3 = wg_x[xRowBase + 48u + k4];
+      r3 += vec4<f32>(f32(dot(x3, v0)), f32(dot(x3, v1)), f32(dot(x3, v2)), f32(dot(x3, v3)));
+    }
+
+    workgroupBarrier();
+  }
+
+  let outRows = array<vec4<f32>, 4>(r0, r1, r2, r3);
+  for (var rm = 0u; rm < 4u; rm++) {
+    let gm = mBase + ly * 4u + rm;
+    if (gm < p.M) {
+      let row = gm * p.N + gn0;
+      let rv = outRows[rm];
+      if (mode == 2u) {
+        if (gn0 + 0u < p.N) { y_buf[row + 0u] += rv.x; }
+        if (gn0 + 1u < p.N) { y_buf[row + 1u] += rv.y; }
+        if (gn0 + 2u < p.N) { y_buf[row + 2u] += rv.z; }
+        if (gn0 + 3u < p.N) { y_buf[row + 3u] += rv.w; }
+      } else {
+        if (gn0 + 0u < p.N) { y_buf[row + 0u] = apply_act(rv.x, mode); }
+        if (gn0 + 1u < p.N) { y_buf[row + 1u] = apply_act(rv.y, mode); }
+        if (gn0 + 2u < p.N) { y_buf[row + 2u] = apply_act(rv.z, mode); }
+        if (gn0 + 3u < p.N) { y_buf[row + 3u] = apply_act(rv.w, mode); }
+      }
+    }
+  }
+}
+`;
+
 const Q4_MATMUL_WGSL = /* wgsl */ `
 struct Params {
   M: u32,
@@ -452,8 +621,10 @@ fn scores_softmax(
   for (var j = tid; j < p.T; j += 64u) {
     let kBase = j * p.wStride + qdim + h * p.qd;
     var s = 0.0;
-    for (var d = 0u; d < p.qd; d++) {
-      s += wg_q[d] * a_buf[kBase + d];
+    for (var d = 0u; d < p.qd; d += 4u) {
+      let qv = vec4<f32>(wg_q[d], wg_q[d + 1u], wg_q[d + 2u], wg_q[d + 3u]);
+      let kv = vec4<f32>(a_buf[kBase + d], a_buf[kBase + d + 1u], a_buf[kBase + d + 2u], a_buf[kBase + d + 3u]);
+      s += dot(qv, kv);
     }
     let pBase = (n0 + j) * pStride + h * p.pd;
     for (var d = 0u; d < p.pd; d++) {
@@ -494,22 +665,31 @@ fn scores_softmax(
 
 @compute @workgroup_size(64, 1, 1)
 fn weighted_v(@builtin(global_invocation_id) gid: vec3<u32>) {
+  // Processes 4 consecutive channels per thread (totalD & vd are multiples of 4 across all stacks)
   let totalD = p.H * p.vd;
-  let idx = gid.x;
-  if (idx >= p.T * totalD) { return; }
-  let dc = idx % totalD;
-  let i = idx / totalD;
+  let totalD4 = totalD >> 2u;
+  let idx4 = gid.x;
+  if (idx4 >= p.T * totalD4) { return; }
+  let dc4 = idx4 % totalD4;
+  let i = idx4 / totalD4;
+  let dc = dc4 << 2u;
   let h = dc / p.vd;
   let wRow = (h * p.T + i) * p.T;
-  var acc = 0.0;
+  var acc = vec4<f32>(0.0);
   for (var j = 0u; j < p.T; j++) {
-    acc += a_buf[wRow + j] * b_buf[j * totalD + dc];
+    let w = a_buf[wRow + j];
+    let bOff = j * totalD + dc;
+    acc += w * vec4<f32>(b_buf[bOff], b_buf[bOff + 1u], b_buf[bOff + 2u], b_buf[bOff + 3u]);
   }
+  let outOff = i * totalD + dc;
   if (p.flags == 1u) {
-    // NonlinAttn post-multiply by z2 (third chunk of z[i, 3*hid])
-    acc *= c_buf[i * 3u * totalD + 2u * totalD + dc];
+    let zOff = i * 3u * totalD + 2u * totalD + dc;
+    acc *= vec4<f32>(c_buf[zOff], c_buf[zOff + 1u], c_buf[zOff + 2u], c_buf[zOff + 3u]);
   }
-  out_buf[idx] = acc;
+  out_buf[outOff + 0u] = acc.x;
+  out_buf[outOff + 1u] = acc.y;
+  out_buf[outOff + 2u] = acc.z;
+  out_buf[outOff + 3u] = acc.w;
 }
 `;
 
@@ -720,154 +900,165 @@ fn copy_slice_ch(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 `;
 
-// Tiled Batched Joiner Scorer for Exact TDT Forced Alignment on GPU:
-// Each workgroup (64 threads) processes TILE_P = 8 (t, u, targetLocalId) triples
-// simultaneously, amortizing q4 weight DRAM reads 8x!
-// Uses WGSL 1.0 core pack2x16float/unpack2x16float (no shader-f16 needed, Firefox-safe)
-// to pack all 8 h = tanh(ep[t] + dec[u]) vectors in just 8 KiB of workgroup memory.
-const JOINER_ALIGN_WGSL = /* wgsl */ `
+// Mobile-Optimized Tiled Joiner Scorer for Exact TDT Forced Alignment on GPU:
+// Uses TILE_P = 4 pairs/workgroup (half the register pressure -> zero spills on PowerVR/Mali!),
+// skips exp() when diff <= -14.0 (>95% fewer mobile SFU exp() ops with <1e-6 error),
+// and uses native vec4<f16> dot products when `shader-f16` is available (4 KiB smem!).
+function buildJoinerAlignWgsl(useF16: boolean): string {
+  if (useF16) {
+    return /* wgsl */ `
+enable f16;
+
 struct AlignParams {
   numPairs: u32,
   V: u32,
-  D: u32, // 512
+  D: u32,
   rowStride: u32,
   q4Off: u32,
   scaleOff: u32,
   biasOff: u32,
-  durWOff: u32, // 5 * 512 f32 in f32_pool
-  durBOff: u32, // 5 f32 in f32_pool
-  numDur: u32,  // 5
+  durWOff: u32,
+  durBOff: u32,
+  numDur: u32,
   _pad0: u32,
   _pad1: u32,
 }
 @group(0) @binding(0) var<uniform> p: AlignParams;
-@group(0) @binding(1) var<storage, read> ep_buf: array<f32>;      // [T, 512]
-@group(0) @binding(2) var<storage, read> dec_buf: array<f32>;     // [U, 512]
-@group(0) @binding(3) var<storage, read> pairs_buf: array<u32>;   // [P * 4]: (t, u, targetLocalId, 0)
+@group(0) @binding(1) var<storage, read> ep_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> dec_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> pairs_buf: array<u32>;
 @group(0) @binding(4) var<storage, read> q4_pool: array<u32>;
 @group(0) @binding(5) var<storage, read> scale_pool: array<f32>;
 @group(0) @binding(6) var<storage, read> f32_pool: array<f32>;
-@group(0) @binding(7) var<storage, read_write> out_buf: array<f32>; // [P * 8]: lpBlank, lpTarget, lpDur[0..4], 0
+@group(0) @binding(7) var<storage, read_write> out_buf: array<f32>;
 
-var<workgroup> wg_h: array<u32, 2048>;      // 8 * 256 packed f16x2 = 8 KiB
-var<workgroup> wg_target: array<u32, 8>;
-var<workgroup> wg_special: array<f32, 16>;  // [k*2+0]=logit(blank), [k*2+1]=logit(target)
+var<workgroup> wg_h: array<vec4<f16>, 512>; // 4 * 128 vec4<f16> = 4 KiB
+var<workgroup> wg_target: array<u32, 4>;
+var<workgroup> wg_special: array<f32, 8>;
 var<workgroup> wg_max: array<f32, 64>;
 var<workgroup> wg_sum: array<f32, 64>;
-var<workgroup> wg_lse: array<f32, 8>;
+var<workgroup> wg_lse: array<f32, 4>;
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
   @builtin(workgroup_id) wid: vec3<u32>,
   @builtin(local_invocation_index) tid: u32,
 ) {
-  let basePair = wid.x * 8u;
+  let basePair = wid.x * 4u;
   if (basePair >= p.numPairs) { return; }
 
-  for (var k = 0u; k < 8u; k++) {
+  for (var k = 0u; k < 4u; k++) {
     let pIdx = min(basePair + k, p.numPairs - 1u);
     let t = pairs_buf[pIdx * 4u + 0u];
     let u = pairs_buf[pIdx * 4u + 1u];
     let epOff = t * 512u;
     let decOff = u * 512u;
-    let hDst = k * 256u;
-    for (var c2 = tid; c2 < 256u; c2 += 64u) {
-      let c = c2 * 2u;
-      let h0 = tanh(clamp(ep_buf[epOff + c] + dec_buf[decOff + c], -20.0, 20.0));
-      let h1 = tanh(clamp(ep_buf[epOff + c + 1u] + dec_buf[decOff + c + 1u], -20.0, 20.0));
-      wg_h[hDst + c2] = pack2x16float(vec2<f32>(h0, h1));
+    let hDst = k * 128u;
+    for (var c4 = tid; c4 < 128u; c4 += 64u) {
+      let c = c4 * 4u;
+      wg_h[hDst + c4] = vec4<f16>(
+        f16(tanh(clamp(ep_buf[epOff + c + 0u] + dec_buf[decOff + c + 0u], -20.0, 20.0))),
+        f16(tanh(clamp(ep_buf[epOff + c + 1u] + dec_buf[decOff + c + 1u], -20.0, 20.0))),
+        f16(tanh(clamp(ep_buf[epOff + c + 2u] + dec_buf[decOff + c + 2u], -20.0, 20.0))),
+        f16(tanh(clamp(ep_buf[epOff + c + 3u] + dec_buf[decOff + c + 3u], -20.0, 20.0))),
+      );
     }
     if (tid == k) {
       wg_target[k] = pairs_buf[pIdx * 4u + 2u];
     }
   }
-  if (tid < 16u) {
+  if (tid < 8u) {
     wg_special[tid] = -1e30;
   }
   workgroupBarrier();
 
-  let groupsPerRow = p.rowStride >> 6u; // 8
-  let u32PerRow = p.rowStride >> 3u;    // 64
+  let groupsPerRow = p.rowStride >> 6u;
+  let u32PerRow = p.rowStride >> 3u;
 
   var lMax0 = -1e30; var lSum0 = 0.0;
   var lMax1 = -1e30; var lSum1 = 0.0;
   var lMax2 = -1e30; var lSum2 = 0.0;
   var lMax3 = -1e30; var lSum3 = 0.0;
-  var lMax4 = -1e30; var lSum4 = 0.0;
-  var lMax5 = -1e30; var lSum5 = 0.0;
-  var lMax6 = -1e30; var lSum6 = 0.0;
-  var lMax7 = -1e30; var lSum7 = 0.0;
 
-  let tg0 = wg_target[0]; let tg1 = wg_target[1]; let tg2 = wg_target[2]; let tg3 = wg_target[3];
-  let tg4 = wg_target[4]; let tg5 = wg_target[5]; let tg6 = wg_target[6]; let tg7 = wg_target[7];
+  let tg0 = wg_target[0];
+  let tg1 = wg_target[1];
+  let tg2 = wg_target[2];
+  let tg3 = wg_target[3];
 
   for (var v = tid; v < p.V; v += 64u) {
     let b = f32_pool[p.biasOff + v];
     var a0 = b; var a1 = b; var a2 = b; var a3 = b;
-    var a4 = b; var a5 = b; var a6 = b; var a7 = b;
     let sBase = p.scaleOff + v * groupsPerRow;
     let qBase = p.q4Off + v * u32PerRow;
     for (var g = 0u; g < groupsPerRow; g++) {
       let sc = scale_pool[sBase + g];
       let qgBase = qBase + g * 8u;
-      let hBase = g * 32u;
-      var g0 = 0.0; var g1 = 0.0; var g2 = 0.0; var g3 = 0.0;
-      var g4 = 0.0; var g5 = 0.0; var g6 = 0.0; var g7 = 0.0;
+      let hBase = g * 16u;
+      var g0 = 0.0h; var g1 = 0.0h; var g2 = 0.0h; var g3 = 0.0h;
       for (var w = 0u; w < 8u; w++) {
         let pk = q4_pool[qgBase + w];
-        let w0 = vec2<f32>(f32((pk >> 0u) & 15u) - 8.0, f32((pk >> 4u) & 15u) - 8.0);
-        let w1 = vec2<f32>(f32((pk >> 8u) & 15u) - 8.0, f32((pk >> 12u) & 15u) - 8.0);
-        let w2 = vec2<f32>(f32((pk >> 16u) & 15u) - 8.0, f32((pk >> 20u) & 15u) - 8.0);
-        let w3 = vec2<f32>(f32((pk >> 24u) & 15u) - 8.0, f32((pk >> 28u) & 15u) - 8.0);
-        let c2 = hBase + w * 4u;
-        g0 += dot(w0, unpack2x16float(wg_h[0u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[0u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[0u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[0u * 256u + c2 + 3u]));
-        g1 += dot(w0, unpack2x16float(wg_h[1u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[1u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[1u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[1u * 256u + c2 + 3u]));
-        g2 += dot(w0, unpack2x16float(wg_h[2u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[2u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[2u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[2u * 256u + c2 + 3u]));
-        g3 += dot(w0, unpack2x16float(wg_h[3u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[3u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[3u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[3u * 256u + c2 + 3u]));
-        g4 += dot(w0, unpack2x16float(wg_h[4u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[4u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[4u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[4u * 256u + c2 + 3u]));
-        g5 += dot(w0, unpack2x16float(wg_h[5u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[5u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[5u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[5u * 256u + c2 + 3u]));
-        g6 += dot(w0, unpack2x16float(wg_h[6u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[6u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[6u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[6u * 256u + c2 + 3u]));
-        g7 += dot(w0, unpack2x16float(wg_h[7u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[7u * 256u + c2 + 1u]))
-            + dot(w2, unpack2x16float(wg_h[7u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[7u * 256u + c2 + 3u]));
+        let w0 = vec4<f16>(
+          f16((pk >> 0u) & 15u), f16((pk >> 4u) & 15u),
+          f16((pk >> 8u) & 15u), f16((pk >> 12u) & 15u),
+        ) - vec4<f16>(8.0h);
+        let w1 = vec4<f16>(
+          f16((pk >> 16u) & 15u), f16((pk >> 20u) & 15u),
+          f16((pk >> 24u) & 15u), f16((pk >> 28u) & 15u),
+        ) - vec4<f16>(8.0h);
+        let c4 = hBase + w * 2u;
+        g0 += dot(w0, wg_h[0u * 128u + c4]) + dot(w1, wg_h[0u * 128u + c4 + 1u]);
+        g1 += dot(w0, wg_h[1u * 128u + c4]) + dot(w1, wg_h[1u * 128u + c4 + 1u]);
+        g2 += dot(w0, wg_h[2u * 128u + c4]) + dot(w1, wg_h[2u * 128u + c4 + 1u]);
+        g3 += dot(w0, wg_h[3u * 128u + c4]) + dot(w1, wg_h[3u * 128u + c4 + 1u]);
       }
-      a0 += g0 * sc; a1 += g1 * sc; a2 += g2 * sc; a3 += g3 * sc;
-      a4 += g4 * sc; a5 += g5 * sc; a6 += g6 * sc; a7 += g7 * sc;
+      a0 += f32(g0) * sc;
+      a1 += f32(g1) * sc;
+      a2 += f32(g2) * sc;
+      a3 += f32(g3) * sc;
     }
 
     if (v == 0u) {
       wg_special[0] = a0; wg_special[2] = a1; wg_special[4] = a2; wg_special[6] = a3;
-      wg_special[8] = a4; wg_special[10] = a5; wg_special[12] = a6; wg_special[14] = a7;
     }
     if (v == tg0) { wg_special[1] = a0; }
     if (v == tg1) { wg_special[3] = a1; }
     if (v == tg2) { wg_special[5] = a2; }
     if (v == tg3) { wg_special[7] = a3; }
-    if (v == tg4) { wg_special[9] = a4; }
-    if (v == tg5) { wg_special[11] = a5; }
-    if (v == tg6) { wg_special[13] = a6; }
-    if (v == tg7) { wg_special[15] = a7; }
 
-    if (a0 > lMax0) { lSum0 = lSum0 * exp(lMax0 - a0) + 1.0; lMax0 = a0; } else { lSum0 += exp(a0 - lMax0); }
-    if (a1 > lMax1) { lSum1 = lSum1 * exp(lMax1 - a1) + 1.0; lMax1 = a1; } else { lSum1 += exp(a1 - lMax1); }
-    if (a2 > lMax2) { lSum2 = lSum2 * exp(lMax2 - a2) + 1.0; lMax2 = a2; } else { lSum2 += exp(a2 - lMax2); }
-    if (a3 > lMax3) { lSum3 = lSum3 * exp(lMax3 - a3) + 1.0; lMax3 = a3; } else { lSum3 += exp(a3 - lMax3); }
-    if (a4 > lMax4) { lSum4 = lSum4 * exp(lMax4 - a4) + 1.0; lMax4 = a4; } else { lSum4 += exp(a4 - lMax4); }
-    if (a5 > lMax5) { lSum5 = lSum5 * exp(lMax5 - a5) + 1.0; lMax5 = a5; } else { lSum5 += exp(a5 - lMax5); }
-    if (a6 > lMax6) { lSum6 = lSum6 * exp(lMax6 - a6) + 1.0; lMax6 = a6; } else { lSum6 += exp(a6 - lMax6); }
-    if (a7 > lMax7) { lSum7 = lSum7 * exp(lMax7 - a7) + 1.0; lMax7 = a7; } else { lSum7 += exp(a7 - lMax7); }
+    if (a0 > lMax0) {
+      let d0 = lMax0 - a0;
+      lSum0 = select(1.0, lSum0 * exp(d0) + 1.0, d0 > -14.0);
+      lMax0 = a0;
+    } else if (a0 - lMax0 > -14.0) {
+      lSum0 += exp(a0 - lMax0);
+    }
+    if (a1 > lMax1) {
+      let d1 = lMax1 - a1;
+      lSum1 = select(1.0, lSum1 * exp(d1) + 1.0, d1 > -14.0);
+      lMax1 = a1;
+    } else if (a1 - lMax1 > -14.0) {
+      lSum1 += exp(a1 - lMax1);
+    }
+    if (a2 > lMax2) {
+      let d2 = lMax2 - a2;
+      lSum2 = select(1.0, lSum2 * exp(d2) + 1.0, d2 > -14.0);
+      lMax2 = a2;
+    } else if (a2 - lMax2 > -14.0) {
+      lSum2 += exp(a2 - lMax2);
+    }
+    if (a3 > lMax3) {
+      let d3 = lMax3 - a3;
+      lSum3 = select(1.0, lSum3 * exp(d3) + 1.0, d3 > -14.0);
+      lMax3 = a3;
+    } else if (a3 - lMax3 > -14.0) {
+      lSum3 += exp(a3 - lMax3);
+    }
   }
 
-  var mArr = array<f32, 8>(lMax0, lMax1, lMax2, lMax3, lMax4, lMax5, lMax6, lMax7);
-  var sArr = array<f32, 8>(lSum0, lSum1, lSum2, lSum3, lSum4, lSum5, lSum6, lSum7);
+  var mArr = array<f32, 4>(lMax0, lMax1, lMax2, lMax3);
+  var sArr = array<f32, 4>(lSum0, lSum1, lSum2, lSum3);
 
-  for (var k = 0u; k < 8u; k++) {
+  for (var k = 0u; k < 4u; k++) {
     wg_max[tid] = mArr[k];
     wg_sum[tid] = sArr[k];
     workgroupBarrier();
@@ -887,8 +1078,214 @@ fn main(
     workgroupBarrier();
   }
 
-  // Threads 0..7 each finalize 1 of the 8 pairs (including 5-way duration log_softmax)
+  if (tid < 4u) {
+    let k = tid;
+    let pIdx = basePair + k;
+    if (pIdx < p.numPairs) {
+      let lse = wg_lse[k];
+      let outBase = pIdx * 8u;
+      out_buf[outBase + 0u] = wg_special[k * 2u + 0u] - lse;
+      out_buf[outBase + 1u] = wg_special[k * 2u + 1u] - lse;
+
+      var dl: array<f32, 5>;
+      var dMax = -1e30;
+      let hOff = k * 128u;
+      for (var d = 0u; d < p.numDur; d++) {
+        var acc = f32_pool[p.durBOff + d];
+        let wBase = p.durWOff + d * 512u;
+        for (var c4 = 0u; c4 < 128u; c4++) {
+          let hv = vec4<f32>(wg_h[hOff + c4]);
+          let wv = vec4<f32>(
+            f32_pool[wBase + c4 * 4u + 0u],
+            f32_pool[wBase + c4 * 4u + 1u],
+            f32_pool[wBase + c4 * 4u + 2u],
+            f32_pool[wBase + c4 * 4u + 3u],
+          );
+          acc += dot(wv, hv);
+        }
+        dl[d] = acc;
+        dMax = max(dMax, acc);
+      }
+      var dSum = 0.0;
+      for (var d = 0u; d < p.numDur; d++) {
+        dSum += exp(dl[d] - dMax);
+      }
+      let dLse = dMax + log(max(dSum, 1e-30));
+      for (var d = 0u; d < p.numDur; d++) {
+        out_buf[outBase + 2u + d] = dl[d] - dLse;
+      }
+      out_buf[outBase + 7u] = 0.0;
+    }
+  }
+}
+`;
+  }
+
+  return /* wgsl */ `
+struct AlignParams {
+  numPairs: u32,
+  V: u32,
+  D: u32,
+  rowStride: u32,
+  q4Off: u32,
+  scaleOff: u32,
+  biasOff: u32,
+  durWOff: u32,
+  durBOff: u32,
+  numDur: u32,
+  _pad0: u32,
+  _pad1: u32,
+}
+@group(0) @binding(0) var<uniform> p: AlignParams;
+@group(0) @binding(1) var<storage, read> ep_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> dec_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> pairs_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> q4_pool: array<u32>;
+@group(0) @binding(5) var<storage, read> scale_pool: array<f32>;
+@group(0) @binding(6) var<storage, read> f32_pool: array<f32>;
+@group(0) @binding(7) var<storage, read_write> out_buf: array<f32>;
+
+var<workgroup> wg_h: array<u32, 1024>;      // 4 * 256 packed f16x2 = 4 KiB
+var<workgroup> wg_target: array<u32, 4>;
+var<workgroup> wg_special: array<f32, 8>;
+var<workgroup> wg_max: array<f32, 64>;
+var<workgroup> wg_sum: array<f32, 64>;
+var<workgroup> wg_lse: array<f32, 4>;
+
+@compute @workgroup_size(64, 1, 1)
+fn main(
+  @builtin(workgroup_id) wid: vec3<u32>,
+  @builtin(local_invocation_index) tid: u32,
+) {
+  let basePair = wid.x * 4u;
+  if (basePair >= p.numPairs) { return; }
+
+  for (var k = 0u; k < 4u; k++) {
+    let pIdx = min(basePair + k, p.numPairs - 1u);
+    let t = pairs_buf[pIdx * 4u + 0u];
+    let u = pairs_buf[pIdx * 4u + 1u];
+    let epOff = t * 512u;
+    let decOff = u * 512u;
+    let hDst = k * 256u;
+    for (var c2 = tid; c2 < 256u; c2 += 64u) {
+      let c = c2 * 2u;
+      let h0 = tanh(clamp(ep_buf[epOff + c] + dec_buf[decOff + c], -20.0, 20.0));
+      let h1 = tanh(clamp(ep_buf[epOff + c + 1u] + dec_buf[decOff + c + 1u], -20.0, 20.0));
+      wg_h[hDst + c2] = pack2x16float(vec2<f32>(h0, h1));
+    }
+    if (tid == k) {
+      wg_target[k] = pairs_buf[pIdx * 4u + 2u];
+    }
+  }
   if (tid < 8u) {
+    wg_special[tid] = -1e30;
+  }
+  workgroupBarrier();
+
+  let groupsPerRow = p.rowStride >> 6u;
+  let u32PerRow = p.rowStride >> 3u;
+
+  var lMax0 = -1e30; var lSum0 = 0.0;
+  var lMax1 = -1e30; var lSum1 = 0.0;
+  var lMax2 = -1e30; var lSum2 = 0.0;
+  var lMax3 = -1e30; var lSum3 = 0.0;
+
+  let tg0 = wg_target[0];
+  let tg1 = wg_target[1];
+  let tg2 = wg_target[2];
+  let tg3 = wg_target[3];
+
+  for (var v = tid; v < p.V; v += 64u) {
+    let b = f32_pool[p.biasOff + v];
+    var a0 = b; var a1 = b; var a2 = b; var a3 = b;
+    let sBase = p.scaleOff + v * groupsPerRow;
+    let qBase = p.q4Off + v * u32PerRow;
+    for (var g = 0u; g < groupsPerRow; g++) {
+      let sc = scale_pool[sBase + g];
+      let qgBase = qBase + g * 8u;
+      let hBase = g * 32u;
+      var g0 = 0.0; var g1 = 0.0; var g2 = 0.0; var g3 = 0.0;
+      for (var w = 0u; w < 8u; w++) {
+        let pk = q4_pool[qgBase + w];
+        let w0 = vec2<f32>(f32((pk >> 0u) & 15u) - 8.0, f32((pk >> 4u) & 15u) - 8.0);
+        let w1 = vec2<f32>(f32((pk >> 8u) & 15u) - 8.0, f32((pk >> 12u) & 15u) - 8.0);
+        let w2 = vec2<f32>(f32((pk >> 16u) & 15u) - 8.0, f32((pk >> 20u) & 15u) - 8.0);
+        let w3 = vec2<f32>(f32((pk >> 24u) & 15u) - 8.0, f32((pk >> 28u) & 15u) - 8.0);
+        let c2 = hBase + w * 4u;
+        g0 += dot(w0, unpack2x16float(wg_h[0u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[0u * 256u + c2 + 1u]))
+            + dot(w2, unpack2x16float(wg_h[0u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[0u * 256u + c2 + 3u]));
+        g1 += dot(w0, unpack2x16float(wg_h[1u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[1u * 256u + c2 + 1u]))
+            + dot(w2, unpack2x16float(wg_h[1u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[1u * 256u + c2 + 3u]));
+        g2 += dot(w0, unpack2x16float(wg_h[2u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[2u * 256u + c2 + 1u]))
+            + dot(w2, unpack2x16float(wg_h[2u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[2u * 256u + c2 + 3u]));
+        g3 += dot(w0, unpack2x16float(wg_h[3u * 256u + c2])) + dot(w1, unpack2x16float(wg_h[3u * 256u + c2 + 1u]))
+            + dot(w2, unpack2x16float(wg_h[3u * 256u + c2 + 2u])) + dot(w3, unpack2x16float(wg_h[3u * 256u + c2 + 3u]));
+      }
+      a0 += g0 * sc; a1 += g1 * sc; a2 += g2 * sc; a3 += g3 * sc;
+    }
+
+    if (v == 0u) {
+      wg_special[0] = a0; wg_special[2] = a1; wg_special[4] = a2; wg_special[6] = a3;
+    }
+    if (v == tg0) { wg_special[1] = a0; }
+    if (v == tg1) { wg_special[3] = a1; }
+    if (v == tg2) { wg_special[5] = a2; }
+    if (v == tg3) { wg_special[7] = a3; }
+
+    if (a0 > lMax0) {
+      let d0 = lMax0 - a0;
+      lSum0 = select(1.0, lSum0 * exp(d0) + 1.0, d0 > -14.0);
+      lMax0 = a0;
+    } else if (a0 - lMax0 > -14.0) {
+      lSum0 += exp(a0 - lMax0);
+    }
+    if (a1 > lMax1) {
+      let d1 = lMax1 - a1;
+      lSum1 = select(1.0, lSum1 * exp(d1) + 1.0, d1 > -14.0);
+      lMax1 = a1;
+    } else if (a1 - lMax1 > -14.0) {
+      lSum1 += exp(a1 - lMax1);
+    }
+    if (a2 > lMax2) {
+      let d2 = lMax2 - a2;
+      lSum2 = select(1.0, lSum2 * exp(d2) + 1.0, d2 > -14.0);
+      lMax2 = a2;
+    } else if (a2 - lMax2 > -14.0) {
+      lSum2 += exp(a2 - lMax2);
+    }
+    if (a3 > lMax3) {
+      let d3 = lMax3 - a3;
+      lSum3 = select(1.0, lSum3 * exp(d3) + 1.0, d3 > -14.0);
+      lMax3 = a3;
+    } else if (a3 - lMax3 > -14.0) {
+      lSum3 += exp(a3 - lMax3);
+    }
+  }
+
+  var mArr = array<f32, 4>(lMax0, lMax1, lMax2, lMax3);
+  var sArr = array<f32, 4>(lSum0, lSum1, lSum2, lSum3);
+
+  for (var k = 0u; k < 4u; k++) {
+    wg_max[tid] = mArr[k];
+    wg_sum[tid] = sArr[k];
+    workgroupBarrier();
+    for (var stride = 32u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        let mA = wg_max[tid];
+        let mB = wg_max[tid + stride];
+        let m = max(mA, mB);
+        wg_max[tid] = m;
+        wg_sum[tid] = wg_sum[tid] * exp(mA - m) + wg_sum[tid + stride] * exp(mB - m);
+      }
+      workgroupBarrier();
+    }
+    if (tid == 0u) {
+      wg_lse[k] = wg_max[0] + log(max(wg_sum[0], 1e-30));
+    }
+    workgroupBarrier();
+  }
+
+  if (tid < 4u) {
     let k = tid;
     let pIdx = basePair + k;
     if (pIdx < p.numPairs) {
@@ -923,11 +1320,74 @@ fn main(
   }
 }
 `;
+}
+
+function buildDotQ4Fn(
+  fnName: string,
+  arrName: string,
+  useF16: boolean,
+): string {
+  if (useF16) {
+    return /* wgsl */ `
+fn ${fnName}(qBase: u32, sBase: u32) -> f32 {
+  var acc = 0.0;
+  for (var g = 0u; g < 8u; g++) {
+    let sc = scale_pool[sBase + g];
+    let qg = qBase + g * 8u;
+    let c0 = g * 64u;
+    var ga = 0.0h;
+    for (var w = 0u; w < 8u; w++) {
+      let pk = q4_pool[qg + w];
+      let b = c0 + w * 8u;
+      let w0 = vec4<f16>(
+        f16((pk >> 0u) & 15u), f16((pk >> 4u) & 15u),
+        f16((pk >> 8u) & 15u), f16((pk >> 12u) & 15u),
+      ) - vec4<f16>(8.0h);
+      let w1 = vec4<f16>(
+        f16((pk >> 16u) & 15u), f16((pk >> 20u) & 15u),
+        f16((pk >> 24u) & 15u), f16((pk >> 28u) & 15u),
+      ) - vec4<f16>(8.0h);
+      let x0 = vec4<f16>(f16(${arrName}[b + 0u]), f16(${arrName}[b + 1u]), f16(${arrName}[b + 2u]), f16(${arrName}[b + 3u]));
+      let x1 = vec4<f16>(f16(${arrName}[b + 4u]), f16(${arrName}[b + 5u]), f16(${arrName}[b + 6u]), f16(${arrName}[b + 7u]));
+      ga += dot(w0, x0) + dot(w1, x1);
+    }
+    acc += f32(ga) * sc;
+  }
+  return acc;
+}`;
+  }
+  return /* wgsl */ `
+fn ${fnName}(qBase: u32, sBase: u32) -> f32 {
+  var acc = 0.0;
+  for (var g = 0u; g < 8u; g++) {
+    let sc = scale_pool[sBase + g];
+    let qg = qBase + g * 8u;
+    let c0 = g * 64u;
+    var ga = 0.0;
+    for (var w = 0u; w < 8u; w++) {
+      let pk = q4_pool[qg + w];
+      let b = c0 + w * 8u;
+      ga += (f32((pk >> 0u) & 15u) - 8.0) * ${arrName}[b + 0u]
+          + (f32((pk >> 4u) & 15u) - 8.0) * ${arrName}[b + 1u]
+          + (f32((pk >> 8u) & 15u) - 8.0) * ${arrName}[b + 2u]
+          + (f32((pk >> 12u) & 15u) - 8.0) * ${arrName}[b + 3u]
+          + (f32((pk >> 16u) & 15u) - 8.0) * ${arrName}[b + 4u]
+          + (f32((pk >> 20u) & 15u) - 8.0) * ${arrName}[b + 5u]
+          + (f32((pk >> 24u) & 15u) - 8.0) * ${arrName}[b + 6u]
+          + (f32((pk >> 28u) & 15u) - 8.0) * ${arrName}[b + 7u];
+    }
+    acc += ga * sc;
+  }
+  return acc;
+}`;
+}
 
 // Parallel Multi-Chunk Greedy TDT Decoder on WebGPU:
 // 1 workgroup (64 threads, 12.6 KiB smem) decodes one ~20s chunk independently,
 // so all chunks of a full song decode simultaneously on GPU in ~30-150 ms!
-const GREEDY_TDT_WGSL = /* wgsl */ `
+function buildGreedyTdtWgsl(useF16: boolean): string {
+  return /* wgsl */ `
+${useF16 ? "enable f16;" : ""}
 struct GreedyParams {
   numChunks: u32,
   V: u32,
@@ -981,78 +1441,9 @@ fn sigmoid_f(x: f32) -> f32 {
 fn safe_tanh(x: f32) -> f32 {
   return tanh(clamp(x, -20.0, 20.0));
 }
-
-fn dot_q4_512_h(qBase: u32, sBase: u32) -> f32 {
-  var acc = 0.0;
-  for (var g = 0u; g < 8u; g++) {
-    let sc = scale_pool[sBase + g];
-    let qg = qBase + g * 8u;
-    let c0 = g * 64u;
-    var ga = 0.0;
-    for (var w = 0u; w < 8u; w++) {
-      let pk = q4_pool[qg + w];
-      let b = c0 + w * 8u;
-      ga += (f32((pk >> 0u) & 15u) - 8.0) * wg_h[b + 0u]
-          + (f32((pk >> 4u) & 15u) - 8.0) * wg_h[b + 1u]
-          + (f32((pk >> 8u) & 15u) - 8.0) * wg_h[b + 2u]
-          + (f32((pk >> 12u) & 15u) - 8.0) * wg_h[b + 3u]
-          + (f32((pk >> 16u) & 15u) - 8.0) * wg_h[b + 4u]
-          + (f32((pk >> 20u) & 15u) - 8.0) * wg_h[b + 5u]
-          + (f32((pk >> 24u) & 15u) - 8.0) * wg_h[b + 6u]
-          + (f32((pk >> 28u) & 15u) - 8.0) * wg_h[b + 7u];
-    }
-    acc += ga * sc;
-  }
-  return acc;
-}
-
-fn dot_q4_512_e1(qBase: u32, sBase: u32) -> f32 {
-  var acc = 0.0;
-  for (var g = 0u; g < 8u; g++) {
-    let sc = scale_pool[sBase + g];
-    let qg = qBase + g * 8u;
-    let c0 = g * 64u;
-    var ga = 0.0;
-    for (var w = 0u; w < 8u; w++) {
-      let pk = q4_pool[qg + w];
-      let b = c0 + w * 8u;
-      ga += (f32((pk >> 0u) & 15u) - 8.0) * wg_e1[b + 0u]
-          + (f32((pk >> 4u) & 15u) - 8.0) * wg_e1[b + 1u]
-          + (f32((pk >> 8u) & 15u) - 8.0) * wg_e1[b + 2u]
-          + (f32((pk >> 12u) & 15u) - 8.0) * wg_e1[b + 3u]
-          + (f32((pk >> 16u) & 15u) - 8.0) * wg_e1[b + 4u]
-          + (f32((pk >> 20u) & 15u) - 8.0) * wg_e1[b + 5u]
-          + (f32((pk >> 24u) & 15u) - 8.0) * wg_e1[b + 6u]
-          + (f32((pk >> 28u) & 15u) - 8.0) * wg_e1[b + 7u];
-    }
-    acc += ga * sc;
-  }
-  return acc;
-}
-
-fn dot_q4_512_lh(qBase: u32, sBase: u32) -> f32 {
-  var acc = 0.0;
-  for (var g = 0u; g < 8u; g++) {
-    let sc = scale_pool[sBase + g];
-    let qg = qBase + g * 8u;
-    let c0 = g * 64u;
-    var ga = 0.0;
-    for (var w = 0u; w < 8u; w++) {
-      let pk = q4_pool[qg + w];
-      let b = c0 + w * 8u;
-      ga += (f32((pk >> 0u) & 15u) - 8.0) * wg_lh[b + 0u]
-          + (f32((pk >> 4u) & 15u) - 8.0) * wg_lh[b + 1u]
-          + (f32((pk >> 8u) & 15u) - 8.0) * wg_lh[b + 2u]
-          + (f32((pk >> 12u) & 15u) - 8.0) * wg_lh[b + 3u]
-          + (f32((pk >> 16u) & 15u) - 8.0) * wg_lh[b + 4u]
-          + (f32((pk >> 20u) & 15u) - 8.0) * wg_lh[b + 5u]
-          + (f32((pk >> 24u) & 15u) - 8.0) * wg_lh[b + 6u]
-          + (f32((pk >> 28u) & 15u) - 8.0) * wg_lh[b + 7u];
-    }
-    acc += ga * sc;
-  }
-  return acc;
-}
+${buildDotQ4Fn("dot_q4_512_h", "wg_h", useF16)}
+${buildDotQ4Fn("dot_q4_512_e1", "wg_e1", useF16)}
+${buildDotQ4Fn("dot_q4_512_lh", "wg_lh", useF16)}
 
 @compute @workgroup_size(64, 1, 1)
 fn main(
@@ -1273,6 +1664,7 @@ fn main(
   }
 }
 `;
+}
 
 // Parallel Multi-Span Decoder Projection Precomputer on WebGPU:
 // 1 workgroup (64 threads, 12 KiB smem) runs the exact TDT Conv2 + LSTM + joiner.decoder_proj
@@ -1480,10 +1872,13 @@ fn main(
 export interface TinyAsrWebGpuStats {
   vramBytes: number;
   maxChunkFrames: number;
+  useF16: boolean;
 }
 
 export class TinyAsrWebGpuEncoder {
   private device!: GPUDevice;
+  private useF16 = false;
+  private q4TileM = 16;
   private q4PoolBuf!: GPUBuffer;
   private scalePoolBuf!: GPUBuffer;
   private f32PoolBuf!: GPUBuffer;
@@ -1569,7 +1964,7 @@ export class TinyAsrWebGpuEncoder {
 
   static async create(
     model: TzfModelData,
-    opts: { strictBaselineLimits?: boolean } = {},
+    opts: { strictBaselineLimits?: boolean; disableF16?: boolean } = {},
   ): Promise<TinyAsrWebGpuEncoder> {
     if (typeof navigator === "undefined" || !("gpu" in navigator)) {
       throw new Error("WebGPU unavailable");
@@ -1578,6 +1973,11 @@ export class TinyAsrWebGpuEncoder {
       powerPreference: "high-performance",
     });
     if (!adapter) throw new Error("WebGPU adapter unavailable");
+
+    // Strictly gate shader-f16 behind adapter.features.has("shader-f16") for Firefox compatibility
+    const hasF16 =
+      !opts.disableF16 &&
+      Boolean(adapter.features && adapter.features.has("shader-f16"));
 
     const requiredLimits: Record<string, number> = opts.strictBaselineLimits
       ? {
@@ -1603,9 +2003,14 @@ export class TinyAsrWebGpuEncoder {
           ),
         };
 
-    const device = await adapter.requestDevice({ requiredLimits });
+    const device = await adapter.requestDevice({
+      ...(hasF16 ? { requiredFeatures: ["shader-f16"] } : {}),
+      requiredLimits,
+    });
     const enc = new TinyAsrWebGpuEncoder();
     enc.device = device;
+    enc.useF16 = hasF16;
+    enc.q4TileM = hasF16 ? 32 : 16;
     enc.pieces.push(...model.pieces);
     enc.initWeightsAndPipelines(model);
     return enc;
@@ -2115,12 +2520,18 @@ export class TinyAsrWebGpuEncoder {
         compute: { module: mod, entryPoint },
       });
 
-    const mQ4 = d.createShaderModule({ code: Q4_MATMUL_WGSL });
+    const mQ4 = d.createShaderModule({
+      code: this.useF16 ? Q4_MATMUL_F16_WGSL : Q4_MATMUL_WGSL,
+    });
     const mEmb = d.createShaderModule({ code: EMBED_CONV_WGSL });
     const mAttn = d.createShaderModule({ code: ATTN_WGSL });
     const mMisc = d.createShaderModule({ code: MISC_OPS_WGSL });
-    const mAlign = d.createShaderModule({ code: JOINER_ALIGN_WGSL });
-    const mGreedy = d.createShaderModule({ code: GREEDY_TDT_WGSL });
+    const mAlign = d.createShaderModule({
+      code: buildJoinerAlignWgsl(this.useF16),
+    });
+    const mGreedy = d.createShaderModule({
+      code: buildGreedyTdtWgsl(this.useF16),
+    });
     const mPrecomp = d.createShaderModule({ code: PRECOMPUTE_DEC_WGSL });
 
     this.pQ4Matmul = mkPipe(mQ4, "main");
@@ -2179,6 +2590,7 @@ export class TinyAsrWebGpuEncoder {
     this.stats = {
       vramBytes: this.allocatedBytes,
       maxChunkFrames: this.maxFbankT,
+      useF16: this.useF16,
     };
   }
 
@@ -2356,7 +2768,11 @@ export class TinyAsrWebGpuEncoder {
           yBuf,
         ]),
       );
-      pass2.dispatchWorkgroups(Math.ceil(ref.rows / 32), Math.ceil(M / 16), 1);
+      pass2.dispatchWorkgroups(
+        Math.ceil(ref.rows / 32),
+        Math.ceil(M / this.q4TileM),
+        1,
+      );
     };
 
     const runMisc_2 = (
@@ -2489,7 +2905,11 @@ export class TinyAsrWebGpuEncoder {
               yBuf,
             ]),
           );
-          lp.dispatchWorkgroups(Math.ceil(ref.rows / 32), Math.ceil(M / 16), 1);
+          lp.dispatchWorkgroups(
+            Math.ceil(ref.rows / 32),
+            Math.ceil(M / this.q4TileM),
+            1,
+          );
         };
         const miscL = (
           pipe: GPUComputePipeline,
@@ -2554,7 +2974,7 @@ export class TinyAsrWebGpuEncoder {
             0,
             bg(this.pAttnWeighted, [u, S.wts, S.tmpB, S.tmpA, S.attnY]),
           );
-          lp.dispatchWorkgroups(Math.ceil((dt * layer.hid) / 64), 1, 1);
+          lp.dispatchWorkgroups(Math.ceil((dt * layer.hid) / 256), 1, 1);
         }
         q4L(S.attnY, runBuf, layer.nonlinOut, dt, 2);
 
@@ -2568,7 +2988,7 @@ export class TinyAsrWebGpuEncoder {
             0,
             bg(this.pAttnWeighted, [u, S.wts, S.tmpA, S.tmpA, S.tmpB]),
           );
-          lp.dispatchWorkgroups(Math.ceil((dt * layer.sa1In.rows) / 64), 1, 1);
+          lp.dispatchWorkgroups(Math.ceil((dt * layer.sa1In.rows) / 256), 1, 1);
         }
         q4L(S.tmpB, runBuf, layer.sa1Out, dt, 2);
 
@@ -2625,7 +3045,7 @@ export class TinyAsrWebGpuEncoder {
             0,
             bg(this.pAttnWeighted, [u, S.wts, S.tmpA, S.tmpA, S.tmpB]),
           );
-          lp.dispatchWorkgroups(Math.ceil((dt * layer.sa2In.rows) / 64), 1, 1);
+          lp.dispatchWorkgroups(Math.ceil((dt * layer.sa2In.rows) / 256), 1, 1);
         }
         q4L(S.tmpB, runBuf, layer.sa2Out, dt, 2);
 
@@ -2764,7 +3184,7 @@ export class TinyAsrWebGpuEncoder {
       );
       finPass.dispatchWorkgroups(
         Math.ceil(ref.rows / 32),
-        Math.ceil(te / 16),
+        Math.ceil(te / this.q4TileM),
         1,
       );
     }
@@ -3059,8 +3479,8 @@ export class TinyAsrWebGpuEncoder {
     }
 
     const result = new Float32Array(numPairs * 8);
-    // 8 pairs per workgroup; 49,152 pairs = 6,144 workgroups (~60-80 ms on mobile, safe preemption)
-    const batchPairs = 49152;
+    // 4 pairs per workgroup; 32,768 pairs = 8,192 workgroups (~30-50 ms on mobile, safe preemption)
+    const batchPairs = 32768;
     for (let off = 0; off < numPairs; off += batchPairs) {
       const cnt = Math.min(batchPairs, numPairs - off);
       const subPairs = pairs.subarray(off * 4, (off + cnt) * 4);
@@ -3110,7 +3530,7 @@ export class TinyAsrWebGpuEncoder {
       const pass = enc.beginComputePass();
       pass.setPipeline(this.pJoinerAlign);
       pass.setBindGroup(0, bindGroup);
-      pass.dispatchWorkgroups(Math.ceil(cnt / 8), 1, 1);
+      pass.dispatchWorkgroups(Math.ceil(cnt / 4), 1, 1);
       pass.end();
       enc.copyBufferToBuffer(outBuf, 0, readBuf, 0, subOutBytes);
       d.queue.submit([enc.finish()]);

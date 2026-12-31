@@ -256,8 +256,8 @@ async function handleTranscribe(req: TinyAsrWorkerRequest): Promise<void> {
   const totalT = Math.max(1, Math.ceil(durationSec * 25));
   const epAll = new Float32Array(totalT * 512);
   const winSec = 20;
-  const strideSec = 16;
-  const padSec = (winSec - strideSec) / 2; // 2s
+  const strideSec = 17;
+  const padSec = (winSec - strideSec) / 2; // 1.5s guard on each side
   const totalChunks = Math.max(1, Math.ceil(durationSec / strideSec));
 
   try {
@@ -341,10 +341,12 @@ async function handleTranscribe(req: TinyAsrWorkerRequest): Promise<void> {
             w1 === W
               ? durationSec
               : Math.min(durationSec, rough.words[w1 - 1].end + 2.0);
+          const slice = rough.words.slice(w0, w1);
           spanReqs.push({
             tStart: Math.max(0, Math.floor(tLoSec * 25)),
             tEnd: Math.min(totalT, Math.ceil(tHiSec * 25)),
-            words: rough.words.slice(w0, w1).map((w) => w.text),
+            words: slice.map((w) => w.text),
+            wordRoughTimes: slice.map((w) => ({ start: w.start, end: w.end })),
           });
         }
 
