@@ -12,11 +12,13 @@ export const DEFAULT_SEPARATION_MODEL: SeparationPresetId = "voc_ft_u2";
 
 export function resolveAssetUrl(relPath: string): string {
   const clean = relPath.replace(/^\/+/, "");
-  const base = import.meta.env.BASE_URL || "./";
-  if (typeof window !== "undefined" && window.location) {
-    return new URL(clean, new URL(base, window.location.href)).href;
+  if (typeof document !== "undefined" && document.baseURI) {
+    return new URL(clean, document.baseURI).href;
   }
-  return `${base}${clean}`;
+  if (typeof window !== "undefined" && window.location) {
+    return new URL(clean, window.location.href).href;
+  }
+  return `./${clean}`;
 }
 
 export const SEPARATION_MODEL: SeparationModelOption = {

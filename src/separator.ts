@@ -102,12 +102,9 @@ function getOrCreateWorker(): Worker | null {
   if (workerUnavailable || typeof Worker === "undefined") return null;
   if (sharedWorker) return sharedWorker;
   try {
-    sharedWorker = new Worker(
-      new URL("./separator-worker.ts", import.meta.url),
-      {
-        type: "module",
-      },
-    );
+    sharedWorker = new Worker(resolveAssetUrl("separator-worker.js"), {
+      type: "module",
+    });
     return sharedWorker;
   } catch {
     workerUnavailable = true;

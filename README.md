@@ -10,7 +10,7 @@ Live site: **https://lyrics.slopworks.org/**
 
 ## Development
 
-Requires [Bun](https://bun.sh) `>= 1.5.0`.
+Requires [Bun](https://bun.sh) `>= 1.5.0`. Model and WASM binaries are stored in the [`models-v1`](https://github.com/slopworks-org/tinyasr-lyrics/releases/tag/models-v1) GitHub Release and downloaded automatically with SHA-256 verification on `bun run dev` (or explicitly via `bun run fetch:models`).
 
 ```bash
 bun install
@@ -21,7 +21,8 @@ Run the full check gate (typecheck, lint, format check, unused code, tests) and 
 
 ```bash
 bun run check
-bun run build
+bun run fetch:models
+bun run build -- --require-models
 ```
 
 ## License

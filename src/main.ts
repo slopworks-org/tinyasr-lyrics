@@ -1,4 +1,3 @@
-import "./style.css";
 import { alignLyricsToAsr, type AlignmentResult } from "./align";
 import { extractAudioMetadata } from "./audio-meta";
 import { autoLookupLrclib, searchLrclib, type LrclibCandidate } from "./lrclib";

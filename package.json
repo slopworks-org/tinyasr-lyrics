@@ -16,9 +16,9 @@
     "bun": ">=1.5.0"
   },
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
+    "dev": "bun scripts/dev.ts",
+    "build": "bun scripts/build.ts",
+    "fetch:models": "bun scripts/fetch-models.ts",
     "typecheck": "bun check --no-script",
     "lint": "oxlint",
     "format": "bun fmt",
@@ -35,7 +35,6 @@
     "@types/bun": "^1.5.0",
     "knip": "^6.53.0",
     "lefthook": "^2.3.2",
-    "oxlint": "^1.97.0",
-    "vite": "^6.4.6"
+    "oxlint": "^1.97.0"
   }
 }

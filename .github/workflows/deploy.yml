@@ -39,10 +39,11 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Fetch model and WASM assets
+        run: bun run fetch:models
+
       - name: Build
-        run: bun run build
-        env:
-          VITE_BASE: /
+        run: bun run build -- --require-models
 
       - uses: actions/configure-pages@v6
 
