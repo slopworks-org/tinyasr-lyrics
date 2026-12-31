@@ -1,0 +1,41 @@
+{
+  "name": "@slopworks/tinyasr-lyrics",
+  "version": "0.1.0",
+  "private": true,
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slopworks-org/tinyasr-lyrics.git"
+  },
+  "bugs": {
+    "url": "https://github.com/slopworks-org/tinyasr-lyrics/issues"
+  },
+  "homepage": "https://slopworks-org.github.io/tinyasr-lyrics/",
+  "type": "module",
+  "engines": {
+    "bun": ">=1.5.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "bun check --no-script",
+    "lint": "oxlint",
+    "format": "bun fmt",
+    "format:check": "bun fmt --check",
+    "knip": "knip",
+    "test": "bun test src",
+    "check": "bun run typecheck && bun run lint && bun run format:check && bun run knip && bun run test",
+    "prepare": "lefthook install"
+  },
+  "dependencies": {
+    "web-audio-separation": "^0.3.1"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "knip": "^6.53.0",
+    "lefthook": "^2.3.2",
+    "oxlint": "^1.97.0",
+    "vite": "^6.4.6"
+  }
+}
