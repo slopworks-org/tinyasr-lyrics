@@ -65,6 +65,10 @@ interface GPUDevice {
     layout: "auto" | GPUPipelineLayout;
     compute: { module: GPUShaderModule; entryPoint: string };
   }): GPUComputePipeline;
+  createComputePipelineAsync(descriptor: {
+    layout: "auto" | GPUPipelineLayout;
+    compute: { module: GPUShaderModule; entryPoint: string };
+  }): Promise<GPUComputePipeline>;
   createBindGroup(descriptor: {
     layout: GPUBindGroupLayout;
     entries: { binding: number; resource: { buffer: GPUBuffer } }[];
