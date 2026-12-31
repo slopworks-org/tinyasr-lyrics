@@ -1,5 +1,18 @@
 import { alignLyricsToAsr, type AlignmentResult } from "./align";
 import { extractAudioMetadata } from "./audio-meta";
+import {
+  formatLinesCount,
+  formatMatchSummary,
+  formatMb,
+  formatOffset,
+  formatSec,
+  formatWordsCount,
+  getLocale,
+  setLocale,
+  t,
+  type Locale,
+  type MessageKey,
+} from "./i18n";
 import { autoLookupLrclib, searchLrclib, type LrclibCandidate } from "./lrclib";
 import {
   buildLyricLines,
@@ -12,7 +25,7 @@ import { TrackPlayer } from "./mixer";
 import {
   DEFAULT_SEPARATION_MODEL,
   displayLangName,
-  LANGUAGE_CHOICES,
+  getLanguageChoices,
 } from "./models-meta";
 import type { AsrResult, LyricLine, SeparationResult } from "./types";
 
@@ -33,6 +46,10 @@ const PAUSE_ICON_SVG =
 // Compensates TinyASR's ~60-90 ms causal emission latency so the word cursor lands on the vocal onset
 const VISUAL_LEAD_SEC = 0.06;
 
+const localeSwitch = $<HTMLDivElement>("locale-switch");
+const localePills = Array.from(
+  localeSwitch.querySelectorAll<HTMLButtonElement>("[data-locale]"),
+);
 const dropzone = $<HTMLLabelElement>("dropzone");
 const audioInput = $<HTMLInputElement>("audio-input");
 const fileTitle = $<HTMLElement>("file-title");
@@ -118,41 +135,118 @@ let timingOffsetSec = 0;
 let isBusy = false;
 let isSeeking = false;
 let rafId: number | null = null;
+let isLrclibManualSearching = false;
+let lrclibEmptyMessageKey: MessageKey | null = null;
 let lastActiveLineIdx = -1;
 let lastActiveWordGlobalIdx = -1;
 let lastClockSec = -1;
 let lastSeekVal = -1;
 
-function pluralRu(n: number, one: string, few: string, many: string): string {
-  const mod10 = n % 10;
-  const mod100 = n % 100;
-  if (mod10 === 1 && mod100 !== 11) return one;
-  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return few;
-  return many;
-}
-
 function setPlayButtonState(playing: boolean) {
   playBtn.innerHTML = playing ? PAUSE_ICON_SVG : PLAY_ICON_SVG;
-  playBtn.setAttribute("aria-label", playing ? "Пауза" : "Воспроизвести");
+  playBtn.setAttribute("aria-label", t(playing ? "pauseAria" : "playAria"));
 }
 
-// Populate language selector
-for (const lang of LANGUAGE_CHOICES) {
-  const opt = document.createElement("option");
-  opt.value = lang.value;
-  opt.textContent = lang.label;
-  asrLangSelect.appendChild(opt);
+function populateLanguageSelect() {
+  const prev = asrLangSelect.value || "auto";
+  asrLangSelect.innerHTML = "";
+  for (const lang of getLanguageChoices()) {
+    const opt = document.createElement("option");
+    opt.value = lang.value;
+    opt.textContent = lang.label;
+    asrLangSelect.appendChild(opt);
+  }
+  asrLangSelect.value = prev;
 }
-asrLangSelect.value = "auto";
+
+function updateSelectedFileDisplay() {
+  if (!selectedFile) {
+    fileTitle.textContent = t("dropzoneTitle");
+    fileMeta.textContent = "MP3, WAV, M4A, OGG, FLAC";
+    fileAction.textContent = t("dropzoneChoose");
+    return;
+  }
+  fileTitle.textContent = selectedFile.name;
+  fileMeta.textContent = selectedFileDurationSec
+    ? `${formatMb(selectedFile.size / 1e6)} · ${formatClock(selectedFileDurationSec)}`
+    : formatMb(selectedFile.size / 1e6);
+  fileAction.textContent = t("dropzoneReplace");
+}
+
+function applyLocale() {
+  const locale = getLocale();
+  document.documentElement.lang = locale;
+
+  localePills.forEach((pill) => {
+    pill.classList.toggle("active", pill.dataset.locale === locale);
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => {
+    const key = el.dataset.i18n as MessageKey | undefined;
+    if (key) el.textContent = t(key);
+  });
+  document
+    .querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(
+      "[data-i18n-placeholder]",
+    )
+    .forEach((el) => {
+      const key = el.dataset.i18nPlaceholder as MessageKey | undefined;
+      if (key) el.placeholder = t(key);
+    });
+  document
+    .querySelectorAll<HTMLElement>("[data-i18n-aria-label]")
+    .forEach((el) => {
+      const key = el.dataset.i18nAriaLabel as MessageKey | undefined;
+      if (key) el.setAttribute("aria-label", t(key));
+    });
+
+  populateLanguageSelect();
+  updateSelectedFileDisplay();
+  setPlayButtonState(player.isPlaying);
+  offsetVal.textContent = formatOffset(timingOffsetSec);
+  lrclibSearchBtn.textContent = t(
+    isLrclibManualSearching ? "lrclibSearchingBtn" : "lrclibSearchBtn",
+  );
+  updateCustomLyricsButtons();
+  if (lrclibCandidates.length > 0 || lrclibEmptyMessageKey) {
+    renderLrclibResults(lrclibEmptyMessageKey ?? undefined);
+  }
+
+  if (lastSep && !isBusy) {
+    sepMetric.textContent = formatSec(lastSep.elapsedSec);
+    sepMsg.textContent = t(
+      lastSep.backend === "webgpu" ? "sepDoneWebgpu" : "sepDoneBandpass",
+    );
+  } else if (!isBusy) {
+    sepMetric.textContent = t("stageWaiting");
+  }
+
+  if (lastAsr && !isBusy) {
+    asrMetric.textContent = formatSec(lastAsr.elapsedSec);
+    asrMsg.textContent = `${formatWordsCount(lastAsr.words.length)}, ${displayLangName(lastAsr.detectedLang)}`;
+    showActiveLyricsView();
+  } else if (!isBusy) {
+    asrMetric.textContent = t("stageWaiting");
+  }
+}
+
+localePills.forEach((pill) => {
+  pill.addEventListener("click", () => {
+    const next = pill.dataset.locale === "ru" ? "ru" : ("en" as Locale);
+    if (next === getLocale()) return;
+    setLocale(next);
+    applyLocale();
+  });
+});
+
+applyLocale();
 
 // File selection & drag-n-drop
 function pickFile(file: File) {
   selectedFile = file;
   selectedFileDurationSec = null;
   dropzone.classList.add("has-file");
-  fileTitle.textContent = file.name;
-  fileMeta.textContent = `${(file.size / 1e6).toFixed(1)} МБ`;
-  fileAction.textContent = "Заменить";
+  updateSelectedFileDisplay();
   runBtn.disabled = isBusy;
   void loadSeparatorModule().then((m) =>
     m.prefetchSeparationModel(DEFAULT_SEPARATION_MODEL),
@@ -230,9 +324,9 @@ function renderLyrics(lines: LyricLine[], streaming = false) {
   lastActiveWordGlobalIdx = -1;
 
   if (!lines.length) {
-    lyricsStage.innerHTML = streaming
-      ? '<div class="lyrics-empty">Распознаём вокал…</div>'
-      : '<div class="lyrics-empty">Слова не найдены. Попробуйте выбрать язык вручную.</div>';
+    lyricsStage.innerHTML = `<div class="lyrics-empty">${t(
+      streaming ? "lyricsStreaming" : "lyricsNotFound",
+    )}</div>`;
     return;
   }
 
@@ -247,7 +341,7 @@ function renderLyrics(lines: LyricLine[], streaming = false) {
     ts.type = "button";
     ts.className = "line-ts";
     ts.textContent = formatLrcTime(Math.max(0, line.start + timingOffsetSec));
-    ts.title = "Перейти к строке";
+    ts.title = t("jumpToLineTitle");
     ts.addEventListener("click", () => {
       void seekAndPlay(Math.max(0, line.start + timingOffsetSec));
     });
@@ -324,18 +418,18 @@ function updateLineTimestampsText() {
 
 function syncLyricsHighlight(rawPlaybackSec: number, force = false) {
   if (!cachedFlatWords.length) return;
-  const t = rawPlaybackSec - timingOffsetSec + VISUAL_LEAD_SEC;
+  const timeSec = rawPlaybackSec - timingOffsetSec + VISUAL_LEAD_SEC;
 
-  // Find the latest word whose start <= t; it stays highlighted strictly until next word's start
+  // Find the latest word whose start <= timeSec; it stays highlighted strictly until next word's start
   let activeWordGlobalIdx = -1;
   let activeLineIdx = -1;
   let lastStartedLineIdx = -1;
 
   for (let i = cachedFlatWords.length - 1; i >= 0; i--) {
     const w = cachedFlatWords[i];
-    if (t >= w.start) {
+    if (timeSec >= w.start) {
       lastStartedLineIdx = w.lineIdx;
-      if (t < w.end) {
+      if (timeSec < w.end) {
         activeWordGlobalIdx = i;
         activeLineIdx = w.lineIdx;
       }
@@ -486,7 +580,7 @@ seekBar.addEventListener("change", () => {
 
 offsetSlider.addEventListener("input", () => {
   timingOffsetSec = Number(offsetSlider.value) / 100;
-  offsetVal.textContent = `${timingOffsetSec >= 0 ? "+" : ""}${timingOffsetSec.toFixed(2)}с`;
+  offsetVal.textContent = formatOffset(timingOffsetSec);
   updateLineTimestampsText();
   syncLyricsHighlight(player.currentTime, true);
 });
@@ -532,17 +626,17 @@ copyLrc.addEventListener("click", async () => {
     offsetSec: timingOffsetSec,
   });
   await navigator.clipboard.writeText(text);
-  const old = copyLrc.textContent;
-  copyLrc.textContent = "Скопировано";
+  copyLrc.textContent = t("copiedLrc");
   setTimeout(() => {
-    copyLrc.textContent = old;
+    copyLrc.textContent = t("copyLrc");
   }, 1500);
 });
 
-function renderLrclibResults(emptyMessage?: string) {
+function renderLrclibResults(emptyKey?: MessageKey) {
+  lrclibEmptyMessageKey = lrclibCandidates.length ? null : (emptyKey ?? null);
   if (!lrclibCandidates.length) {
-    if (emptyMessage) {
-      lrclibResultsEl.innerHTML = `<div class="lrclib-empty">${emptyMessage}</div>`;
+    if (emptyKey) {
+      lrclibResultsEl.innerHTML = `<div class="lrclib-empty">${t(emptyKey)}</div>`;
       lrclibResultsEl.hidden = false;
     } else {
       lrclibResultsEl.innerHTML = "";
@@ -562,7 +656,7 @@ function renderLrclibResults(emptyMessage?: string) {
     const main = document.createElement("span");
     main.className = "lrclib-item-main";
     const titleSpan = document.createElement("span");
-    titleSpan.textContent = cand.trackName || "Без названия";
+    titleSpan.textContent = cand.trackName || t("untitledTrack");
     main.appendChild(titleSpan);
     if (cand.artistName) {
       const artistSpan = document.createElement("span");
@@ -625,9 +719,7 @@ async function startAutoLrclibLookup(file: File) {
       if (gen !== lrclibLookupGen || ac.signal.aborted) return;
 
       selectedFileDurationSec = meta.durationSec;
-      if (meta.durationSec) {
-        fileMeta.textContent = `${(file.size / 1e6).toFixed(1)} МБ · ${formatClock(meta.durationSec)}`;
-      }
+      updateSelectedFileDisplay();
       if (meta.query) {
         lrclibQueryInput.value = meta.query;
       }
@@ -685,10 +777,11 @@ async function runManualLrclibSearch() {
   lrclibAbort = ac;
   const gen = ++lrclibLookupGen;
 
+  isLrclibManualSearching = true;
   lrclibSearchBtn.disabled = true;
-  lrclibSearchBtn.textContent = "Поиск…";
-  lrclibResultsEl.innerHTML = '<div class="lrclib-empty">Поиск в LRCLIB…</div>';
-  lrclibResultsEl.hidden = false;
+  lrclibSearchBtn.textContent = t("lrclibSearchingBtn");
+  lrclibCandidates = [];
+  renderLrclibResults("lrclibSearching");
 
   try {
     const candidates = await searchLrclib(
@@ -700,18 +793,19 @@ async function runManualLrclibSearch() {
 
     lrclibCandidates = candidates;
     if (candidates.length === 0) {
-      renderLrclibResults("В LRCLIB ничего не найдено");
+      renderLrclibResults("lrclibEmpty");
     } else {
       renderLrclibResults();
     }
   } catch (err) {
     if ((err as Error)?.name === "AbortError") return;
     if (gen !== lrclibLookupGen) return;
-    renderLrclibResults("Не удалось подключиться к LRCLIB");
+    renderLrclibResults("lrclibError");
   } finally {
     if (gen === lrclibLookupGen) {
+      isLrclibManualSearching = false;
       lrclibSearchBtn.disabled = false;
-      lrclibSearchBtn.textContent = "Найти";
+      lrclibSearchBtn.textContent = t("lrclibSearchBtn");
     }
   }
 }
@@ -730,15 +824,15 @@ function updateCustomLyricsButtons() {
     hasText && lyricsOrigin === "lrclib",
   );
   if (hasText) {
-    const linesLabel = `${nonEmptyLines.length} ${pluralRu(nonEmptyLines.length, "строка", "строки", "строк")}`;
+    const linesLabel = formatLinesCount(nonEmptyLines.length);
     customLyricsStatus.textContent =
       lyricsOrigin === "lrclib" ? `LRCLIB · ${linesLabel}` : linesLabel;
   } else if (lrclibState === "searching") {
-    customLyricsStatus.textContent = "Поиск в LRCLIB…";
+    customLyricsStatus.textContent = t("lrclibSearching");
   } else if (lrclibState === "instrumental") {
-    customLyricsStatus.textContent = "Инструментал (LRCLIB)";
+    customLyricsStatus.textContent = t("lrclibInstrumental");
   } else if (lrclibState === "not_found") {
-    customLyricsStatus.textContent = "Не найден в LRCLIB";
+    customLyricsStatus.textContent = t("lrclibNotFound");
   } else {
     customLyricsStatus.textContent = "";
   }
@@ -751,8 +845,9 @@ function showActiveLyricsView() {
 
   sourceSwitch.hidden = !(lastAligned && lastAligned.lines.length > 0);
   if (alignedSourcePill) {
-    alignedSourcePill.textContent =
-      lyricsOrigin === "lrclib" ? "LRCLIB" : "Мой текст";
+    alignedSourcePill.textContent = t(
+      lyricsOrigin === "lrclib" ? "sourceLrclib" : "sourceMyLyrics",
+    );
   }
   sourcePills.forEach((p) => {
     p.classList.toggle(
@@ -764,12 +859,12 @@ function showActiveLyricsView() {
   if (useAligned && lastAligned) {
     const pct = Math.round(lastAligned.matchRate * 100);
     const n = lastAligned.lines.length;
-    lyricsSub.textContent = `${n} ${pluralRu(n, "строка", "строки", "строк")}, совпадение ${pct}%`;
+    lyricsSub.textContent = formatMatchSummary(n, pct);
     renderLyrics(lastAligned.lines, false);
     setExportEnabled(n > 0);
   } else {
     const n = lastAsr.lines.length;
-    lyricsSub.textContent = `${n} ${pluralRu(n, "строка", "строки", "строк")}, ${displayLangName(lastAsr.detectedLang)}`;
+    lyricsSub.textContent = `${formatLinesCount(n)}, ${displayLangName(lastAsr.detectedLang)}`;
     renderLyrics(lastAsr.lines, false);
     setExportEnabled(n > 0);
   }
@@ -855,8 +950,8 @@ async function runAsrOnly(sep: SeparationResult) {
   stageAsr.classList.remove("done");
   stageAsr.classList.add("active");
   asrBar.style.width = "5%";
-  asrMetric.textContent = "Запуск…";
-  asrMsg.textContent = "Подготовка TinyASR…";
+  asrMetric.textContent = t("stageStarting");
+  asrMsg.textContent = t("asrPreparing");
   setExportEnabled(false);
   sourceSwitch.hidden = true;
   lyricsSub.textContent = "";
@@ -890,9 +985,8 @@ async function runAsrOnly(sep: SeparationResult) {
   stageAsr.classList.remove("active");
   stageAsr.classList.add("done");
   asrBar.style.width = "100%";
-  asrMetric.textContent = `${asr.elapsedSec.toFixed(1)}с`;
-  const wCount = asr.words.length;
-  asrMsg.textContent = `${wCount} ${pluralRu(wCount, "слово", "слова", "слов")}, ${displayLangName(asr.detectedLang)}`;
+  asrMetric.textContent = formatSec(asr.elapsedSec);
+  asrMsg.textContent = `${formatWordsCount(asr.words.length)}, ${displayLangName(asr.detectedLang)}`;
 
   updateCustomLyricsButtons();
   if (customLyricsInput.value.trim().length > 0) {
@@ -916,8 +1010,8 @@ async function runPipeline() {
   sepBar.style.width = "4%";
   asrBar.style.width = "0%";
   sepMetric.textContent = "0%";
-  asrMetric.textContent = "Ожидание";
-  sepMsg.textContent = "Подготовка аудио…";
+  asrMetric.textContent = t("stageWaiting");
+  sepMsg.textContent = t("sepPreparingAudio");
   asrMsg.textContent = "";
 
   player.stop();
@@ -949,9 +1043,10 @@ async function runPipeline() {
     stageSep.classList.remove("active");
     stageSep.classList.add("done");
     sepBar.style.width = "100%";
-    sepMetric.textContent = `${sep.elapsedSec.toFixed(1)}с`;
-    sepMsg.textContent =
-      sep.backend === "webgpu" ? "Готово (WebGPU)" : "Band-Pass (без WebGPU)";
+    sepMetric.textContent = formatSec(sep.elapsedSec);
+    sepMsg.textContent = t(
+      sep.backend === "webgpu" ? "sepDoneWebgpu" : "sepDoneBandpass",
+    );
 
     playerTitle.textContent = sep.fileName;
     lastClockSec = -1;

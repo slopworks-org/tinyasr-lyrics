@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,6 +10,18 @@
     <div id="app">
       <header class="topbar">
         <h1>TinyASR Lyrics</h1>
+        <div
+          class="segmented small"
+          id="locale-switch"
+          role="group"
+          data-i18n-aria-label="localeSwitchAria"
+          aria-label="Interface language"
+        >
+          <button type="button" class="seg-btn active" data-locale="en">
+            EN
+          </button>
+          <button type="button" class="seg-btn" data-locale="ru">RU</button>
+        </div>
       </header>
 
       <main class="layout">
@@ -22,22 +34,24 @@
               accept="audio/*,video/*"
             />
             <div class="dropzone-text">
-              <strong id="file-title">Выберите или перетащите аудиофайл</strong>
+              <strong id="file-title">Drop or choose an audio file</strong>
               <span id="file-meta">MP3, WAV, M4A, OGG, FLAC</span>
             </div>
-            <span class="dropzone-action" id="file-action">Выбрать</span>
+            <span class="dropzone-action" id="file-action">Choose</span>
           </label>
 
           <div class="controls-grid">
             <label class="field">
-              <span>Язык вокала</span>
+              <span data-i18n="vocalLangLabel">Vocal language</span>
               <select id="asr-lang"></select>
             </label>
           </div>
 
           <details class="lyrics-disclosure" id="lyrics-disclosure">
             <summary class="disclosure-summary">
-              <span class="disclosure-title">Текст песни</span>
+              <span class="disclosure-title" data-i18n="lyricsSectionTitle"
+                >Lyrics</span
+              >
               <span class="disclosure-status" id="custom-lyrics-status"></span>
             </summary>
 
@@ -47,7 +61,8 @@
                   type="search"
                   id="lrclib-query"
                   class="text-input"
-                  placeholder="Поиск в LRCLIB: артист — название"
+                  data-i18n-placeholder="lrclibPlaceholder"
+                  placeholder="Search LRCLIB: artist — title"
                   autocomplete="off"
                 />
                 <button
@@ -55,16 +70,18 @@
                   id="lrclib-search-btn"
                   class="btn secondary small"
                 >
-                  Найти
+                  Search
                 </button>
               </div>
               <div class="lrclib-results" id="lrclib-results" hidden></div>
 
               <div class="custom-lyrics-head">
-                <label for="custom-lyrics">Текст для привязки</label>
+                <label for="custom-lyrics" data-i18n="customLyricsLabel"
+                  >Lyrics to align</label
+                >
                 <div class="custom-lyrics-tools">
                   <label class="btn ghost small file-trigger">
-                    Загрузить .txt / .lrc
+                    <span data-i18n="loadLyricsFile">Load .txt / .lrc</span>
                     <input
                       type="file"
                       id="lyrics-file-input"
@@ -76,39 +93,49 @@
                     type="button"
                     id="apply-lyrics-btn"
                     class="btn secondary small"
+                    data-i18n="applyLyricsBtn"
                     hidden
                   >
-                    Привязать к таймингам
+                    Align to timings
                   </button>
                   <button
                     type="button"
                     id="clear-lyrics-btn"
                     class="btn ghost small"
+                    data-i18n="clearLyricsBtn"
                     hidden
                   >
-                    Очистить
+                    Clear
                   </button>
                 </div>
               </div>
               <textarea
                 id="custom-lyrics"
                 rows="4"
-                placeholder="Подтянется автоматически из LRCLIB, либо вставьте текст / загрузите .txt, .lrc"
+                data-i18n-placeholder="customLyricsPlaceholder"
+                placeholder="Fetched automatically from LRCLIB, or paste lyrics / load .txt, .lrc"
               ></textarea>
             </div>
           </details>
 
           <div class="actions-row">
-            <button type="button" id="run-btn" class="btn primary" disabled>
-              Получить тайминги
+            <button
+              type="button"
+              id="run-btn"
+              class="btn primary"
+              data-i18n="runBtn"
+              disabled
+            >
+              Generate timings
             </button>
             <button
               type="button"
               id="rerun-asr-btn"
               class="btn secondary"
+              data-i18n="rerunAsrBtn"
               hidden
             >
-              Перераспознать текст
+              Re-run recognition
             </button>
           </div>
         </section>
@@ -117,8 +144,10 @@
           <div class="stages">
             <div class="stage" id="stage-sep">
               <div class="stage-head">
-                <span class="stage-name">Выделение голоса</span>
-                <span class="stage-metric" id="sep-metric">Ожидание</span>
+                <span class="stage-name" data-i18n="stageSepName"
+                  >Vocal separation</span
+                >
+                <span class="stage-metric" id="sep-metric">Waiting</span>
               </div>
               <div class="bar-track">
                 <div class="bar-fill" id="sep-bar"></div>
@@ -128,8 +157,10 @@
 
             <div class="stage" id="stage-asr">
               <div class="stage-head">
-                <span class="stage-name">Распознавание и тайминги</span>
-                <span class="stage-metric" id="asr-metric">Ожидание</span>
+                <span class="stage-name" data-i18n="stageAsrName"
+                  >Speech recognition &amp; timings</span
+                >
+                <span class="stage-metric" id="asr-metric">Waiting</span>
               </div>
               <div class="bar-track">
                 <div class="bar-fill" id="asr-bar"></div>
@@ -147,7 +178,7 @@
                 type="button"
                 id="play-btn"
                 class="play-btn"
-                aria-label="Воспроизвести"
+                aria-label="Play"
               >
                 <svg
                   viewBox="0 0 16 16"
@@ -169,7 +200,8 @@
                 <input
                   type="range"
                   id="seek-bar"
-                  aria-label="Позиция воспроизведения"
+                  data-i18n-aria-label="seekAria"
+                  aria-label="Playback position"
                   min="0"
                   max="1000"
                   value="0"
@@ -180,28 +212,31 @@
 
             <div class="export-row">
               <div class="export-group">
-                <span class="export-label">Экспорт</span>
+                <span class="export-label" data-i18n="exportLabel">Export</span>
                 <div class="export-actions">
                   <button
                     type="button"
                     id="dl-lrc"
                     class="btn ghost small"
+                    data-i18n="exportLrcLines"
                     disabled
                   >
-                    LRC строки
+                    LRC lines
                   </button>
                   <button
                     type="button"
                     id="dl-elrc"
                     class="btn ghost small"
+                    data-i18n="exportLrcWords"
                     disabled
                   >
-                    LRC по словам
+                    LRC per word
                   </button>
                   <button
                     type="button"
                     id="dl-srt"
                     class="btn ghost small"
+                    data-i18n="exportSrt"
                     disabled
                   >
                     SRT
@@ -210,16 +245,18 @@
                     type="button"
                     id="copy-lrc"
                     class="btn ghost small"
+                    data-i18n="copyLrc"
                     disabled
                   >
-                    Копировать LRC
+                    Copy LRC
                   </button>
                 </div>
               </div>
 
               <label class="offset-control">
                 <span class="offset-label"
-                  ><span>Сдвиг</span><b id="offset-val">0.00с</b></span
+                  ><span data-i18n="offsetLabel">Offset</span
+                  ><b id="offset-val">+0.00s</b></span
                 >
                 <input
                   type="range"
@@ -235,7 +272,7 @@
           <div class="panel lyrics-panel">
             <div class="lyrics-header">
               <div class="lyrics-title-group">
-                <h2>Текст</h2>
+                <h2 data-i18n="lyricsHeading">Lyrics</h2>
                 <span class="lyrics-sub" id="lyrics-sub"></span>
               </div>
               <div class="lyrics-controls">
@@ -243,7 +280,8 @@
                   class="segmented small"
                   id="source-switch"
                   role="group"
-                  aria-label="Источник текста"
+                  data-i18n-aria-label="sourceSwitchAria"
+                  aria-label="Lyrics source"
                   hidden
                 >
                   <button
@@ -251,7 +289,7 @@
                     class="seg-btn active"
                     data-source="aligned"
                   >
-                    Мой текст
+                    My lyrics
                   </button>
                   <button type="button" class="seg-btn" data-source="asr">
                     TinyASR
@@ -259,14 +297,14 @@
                 </div>
                 <label class="toggle">
                   <input type="checkbox" id="autoscroll" checked />
-                  <span>Автопрокрутка</span>
+                  <span data-i18n="autoscrollLabel">Auto-scroll</span>
                 </label>
               </div>
             </div>
 
             <div class="lyrics-stage" id="lyrics-stage">
-              <div class="lyrics-empty">
-                Текст появится после распознавания.
+              <div class="lyrics-empty" data-i18n="lyricsEmptyInitial">
+                Lyrics will appear after recognition.
               </div>
             </div>
           </div>

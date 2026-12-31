@@ -1,4 +1,15 @@
 import { alignLyricsToAsr } from "./align";
+import {
+  formatAsrDownloading,
+  formatAsrPass1Progress,
+  formatAsrPass1Start,
+  formatAsrPass2Progress,
+  formatAsrProgress,
+  formatAsrStart,
+  formatFetchError,
+  getLocale,
+  t,
+} from "./i18n";
 import { buildLyricLines, type RawTinyAsrWord } from "./lyrics";
 import { displayLangName, resolveAssetUrl } from "./models-meta";
 import type { AsrResult } from "./types";
@@ -78,7 +89,7 @@ function ensureMode(mode) {
   free(a); free(v);
   const e = str(err);
   x.tinyasr_dealloc(err, 256);
-  if (!M) throw new Error(e || "Не удалось загрузить модель TinyASR");
+  if (!M) throw new Error(e || "Failed to load TinyASR model");
   M_MODE = want;
 }
 
@@ -103,7 +114,7 @@ onmessage = ev => {
       const f = x.tinyasr_file_new(M, l[0], beam, err, 512);
       const e = str(err);
       free(l); x.tinyasr_dealloc(err, 512);
-      if (!f) throw new Error(e || "Не удалось запустить TinyASR");
+      if (!f) throw new Error(e || "Failed to start TinyASR");
 
       if (m.context && x.tinyasr_file_set_context) {
         const c = cstr(m.context);
@@ -178,8 +189,7 @@ async function fetchCachedBinary(
   }
 
   const res = await fetch(url);
-  if (!res.ok)
-    throw new Error(`Не удалось загрузить ${url} (HTTP ${res.status})`);
+  if (!res.ok) throw new Error(formatFetchError(url, res.status));
   const total =
     Number(res.headers.get("content-length")) ||
     (expectedMb ? expectedMb * 1e6 : 0);
@@ -348,9 +358,12 @@ function mergeSlotPass(
   return out.toReversed();
 }
 
-function findLastLineIdxBefore(lines: { start: number }[], t: number): number {
+function findLastLineIdxBefore(
+  lines: { start: number }[],
+  timeSec: number,
+): number {
   for (let i = lines.length - 1; i >= 0; i--) {
-    if (lines[i].start <= t) return i;
+    if (lines[i].start <= timeSec) return i;
   }
   return -1;
 }
@@ -468,7 +481,7 @@ class TinyAsrEngine {
   ): Promise<void> {
     if (this.initPromise) return this.initPromise;
     this.initPromise = (async () => {
-      onProgress?.("boot", 0.2, "Загрузка TinyASR WASM…");
+      onProgress?.("boot", 0.2, t("asrLoadingWasm"));
       const [wasm, vadGz, packGz] = await Promise.all([
         pickWasm(),
         fetchCachedBinary(VAD_URL),
@@ -479,14 +492,14 @@ class TinyAsrEngine {
             onProgress?.(
               "model",
               frac * 0.85,
-              `Загрузка речевой модели: ${(loaded / 1e6).toFixed(1)} / ${(Math.max(total, loaded) / 1e6).toFixed(1)} МБ`,
+              formatAsrDownloading(loaded / 1e6, Math.max(total, loaded) / 1e6),
             );
           },
           ASR_PACK_MB,
         ),
       ]);
 
-      onProgress?.("model", 0.9, "Распаковка модели TinyASR…");
+      onProgress?.("model", 0.9, t("asrUnpackingModel"));
       const [vadBuf, packBuf] = await Promise.all([
         gunzipIfNeeded(vadGz),
         gunzipIfNeeded(packGz),
@@ -604,7 +617,7 @@ class TinyAsrEngine {
     const globalContext = plainLines.join(" ").trim();
     const useContext = globalContext.length >= 12;
 
-    callbacks.onProgress("boot", 0.8, "Подготовка аудио (16 кГц)…");
+    callbacks.onProgress("boot", 0.8, t("asrPreparingAudio"));
     // Full 120–8000 Hz + pre-emphasis 0.25 on separated vocals or lyrics-guided fallback;
     // narrow 180–4500 Hz band-pass on blind no-WebGPU fallback.
     const filterOpts =
@@ -613,12 +626,13 @@ class TinyAsrEngine {
         : { hp: 120, preemph: 0.25 };
     const { pcm, durationSec } = await renderTo16kMono(input, filterOpts);
 
-    let langCode: "ru" | "en" | "uk" = "ru";
+    const locale = getLocale();
+    let langCode: "ru" | "en" | "uk" = locale === "ru" ? "ru" : "en";
     if (languageChoice === "auto") {
       const fromText = callbacks.customLyrics
         ? pickLangFromLyrics(callbacks.customLyrics)
         : null;
-      langCode = fromText || "ru";
+      langCode = fromText || (locale === "ru" ? "ru" : "en");
     } else if (
       languageChoice === "en" ||
       languageChoice === "uk" ||
@@ -636,7 +650,7 @@ class TinyAsrEngine {
       callbacks.onProgress(
         "transcribe",
         0,
-        `Проход 1/2 (${displayLangName(langCode)}, контекст)…`,
+        formatAsrPass1Start(displayLangName(langCode)),
       );
       const p1 = await this.decodePcm(pcm, {
         lang: langCode,
@@ -650,7 +664,7 @@ class TinyAsrEngine {
           callbacks.onProgress(
             "transcribe",
             done * 0.45,
-            `Проход 1/2 (общий контекст)… ${Math.round(done * 100)}%`,
+            formatAsrPass1Progress(Math.round(done * 100)),
           );
         },
       });
@@ -686,7 +700,7 @@ class TinyAsrEngine {
           callbacks.onProgress(
             "transcribe",
             0.45 + (winIdx / totalWindows) * 0.5,
-            `Проход 2/2 (уточнение по окнам ${winIdx + 1}/${totalWindows})…`,
+            formatAsrPass2Progress(winIdx + 1, totalWindows),
           );
 
           const slice = pcm.subarray(
@@ -743,7 +757,7 @@ class TinyAsrEngine {
       callbacks.onProgress(
         "transcribe",
         0,
-        `Распознавание (${displayLangName(langCode)})…`,
+        formatAsrStart(displayLangName(langCode)),
       );
       const res = await this.decodePcm(pcm, {
         lang: langCode,
@@ -755,7 +769,7 @@ class TinyAsrEngine {
           callbacks.onProgress(
             "transcribe",
             done,
-            `Распознавание и тайминги… ${Math.round(done * 100)}%`,
+            formatAsrProgress(Math.round(done * 100)),
           );
         },
       });
@@ -772,7 +786,7 @@ class TinyAsrEngine {
       callbacks.onProgress(
         "transcribe",
         0,
-        `Распознавание (${displayLangName(langCode)})…`,
+        formatAsrStart(displayLangName(langCode)),
       );
       const res = await this.decodePcm(pcm, {
         lang: langCode,
@@ -784,7 +798,7 @@ class TinyAsrEngine {
           callbacks.onProgress(
             "transcribe",
             done,
-            `Распознавание и тайминги… ${Math.round(done * 100)}%`,
+            formatAsrProgress(Math.round(done * 100)),
           );
         },
       });
