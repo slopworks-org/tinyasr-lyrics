@@ -168,7 +168,7 @@ function updateSelectedFileDisplay() {
   }
   fileTitle.textContent = selectedFile.name;
   fileMeta.textContent = selectedFileDurationSec
-    ? `${formatMb(selectedFile.size / 1e6)} · ${formatClock(selectedFileDurationSec)}`
+    ? `${formatClock(selectedFileDurationSec)}, ${formatMb(selectedFile.size / 1e6)}`
     : formatMb(selectedFile.size / 1e6);
   fileAction.textContent = t("dropzoneReplace");
 }
@@ -826,7 +826,7 @@ function updateCustomLyricsButtons() {
   if (hasText) {
     const linesLabel = formatLinesCount(nonEmptyLines.length);
     customLyricsStatus.textContent =
-      lyricsOrigin === "lrclib" ? `LRCLIB · ${linesLabel}` : linesLabel;
+      lyricsOrigin === "lrclib" ? `${linesLabel} (LRCLIB)` : linesLabel;
   } else if (lrclibState === "searching") {
     customLyricsStatus.textContent = t("lrclibSearching");
   } else if (lrclibState === "instrumental") {
