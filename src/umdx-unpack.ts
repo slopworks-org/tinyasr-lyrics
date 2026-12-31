@@ -340,6 +340,23 @@ export function buildFoldedGpuWeights(
     upB: Float32Array[] = [];
   const blocks: UmdxLayerWeights["blocks"] = [];
 
+  // Reorder [Cout, Cin, K] -> [Cin, K, Cout] so Cout is contiguous for coalesced vec4 GPU loads.
+  const packConvOikToIko = (t: DecodedTensor): Uint32Array => {
+    const [cout, cin, kh, kw] = t.dims;
+    const kSize = kh * kw;
+    const src = t.data;
+    const dst = new Float32Array(src.length);
+    for (let co = 0; co < cout; co++) {
+      for (let ci = 0; ci < cin; ci++) {
+        const srcBase = (co * cin + ci) * kSize;
+        for (let k = 0; k < kSize; k++) {
+          dst[(ci * kSize + k) * cout + co] = src[srcBase + k];
+        }
+      }
+    }
+    return packF32ToU32PairF16(dst);
+  };
+
   let p4 = 0,
     mmIdx = 0,
     bnIdx = 0;
@@ -353,9 +370,9 @@ export function buildFoldedGpuWeights(
       b2 = bnTuples[bnIdx++];
     blocks.push({
       convW: [
-        packF32ToU32PairF16(c0.w.data),
-        packF32ToU32PairF16(c1.w.data),
-        packF32ToU32PairF16(c2.w.data),
+        packConvOikToIko(c0.w),
+        packConvOikToIko(c1.w),
+        packConvOikToIko(c2.w),
       ],
       convB: [c0.b, c1.b, c2.b],
       mm1W: packF32ToU32PairF16(m1.data),
@@ -368,14 +385,14 @@ export function buildFoldedGpuWeights(
   for (let s = 0; s < cfg.numStages; s++) {
     takeBlock();
     const dn = inner4d[p4++];
-    downW.push(packF32ToU32PairF16(dn.w.data));
+    downW.push(packConvOikToIko(dn.w));
     downB.push(dn.b);
   }
   takeBlock(); // bottleneck
   for (let d = 0; d < cfg.numStages; d++) {
     const up = inner4d[p4++];
     const upBn = bnTuples[bnIdx++];
-    // Fold BN directly into ConvTranspose [Cin, Cout, 2, 2] weight & [Cout] bias!
+    // Fold BN directly into ConvTranspose [Cin, Cout, 2, 2] and reorder -> [Cin, 4, Cout]!
     const [cin, cout] = up.w.dims;
     const foldedW = new Float32Array(up.w.data.length);
     const foldedB = new Float32Array(cout);
@@ -386,10 +403,10 @@ export function buildFoldedGpuWeights(
       for (let co = 0; co < cout; co++) {
         const sc = upBn.scale[co];
         const base = (ci * cout + co) * 4;
-        foldedW[base] = up.w.data[base] * sc;
-        foldedW[base + 1] = up.w.data[base + 1] * sc;
-        foldedW[base + 2] = up.w.data[base + 2] * sc;
-        foldedW[base + 3] = up.w.data[base + 3] * sc;
+        foldedW[(ci * 4 + 0) * cout + co] = up.w.data[base] * sc;
+        foldedW[(ci * 4 + 1) * cout + co] = up.w.data[base + 1] * sc;
+        foldedW[(ci * 4 + 2) * cout + co] = up.w.data[base + 2] * sc;
+        foldedW[(ci * 4 + 3) * cout + co] = up.w.data[base + 3] * sc;
       }
     }
     upW.push(packF32ToU32PairF16(foldedW));
@@ -398,7 +415,7 @@ export function buildFoldedGpuWeights(
   }
 
   return {
-    stemW: packF32ToU32PairF16(stem.w.data),
+    stemW: packConvOikToIko(stem.w),
     stemB: stem.b,
     headW: packF32ToU32PairF16(head.w.data),
     headB: head.b,
