@@ -36,6 +36,21 @@ export async function buildApp(options?: {
 
   await rm(distDir, { recursive: true, force: true });
 
+  const workerBuild = await Bun.build({
+    entrypoints: [path.join(rootDir, "src/separator-worker.ts")],
+    outdir: distDir,
+    naming: "separator-worker-[hash].[ext]",
+    target: "browser",
+    format: "esm",
+    minify,
+    plugins: [ortShimPlugin],
+  });
+  if (!workerBuild.success || workerBuild.outputs.length === 0) {
+    for (const log of workerBuild.logs) console.error(log);
+    throw new Error("Separator worker build failed");
+  }
+  const workerFile = path.basename(workerBuild.outputs[0].path);
+
   const appBuild = await Bun.build({
     entrypoints: [path.join(rootDir, "index.html")],
     outdir: distDir,
@@ -43,25 +58,14 @@ export async function buildApp(options?: {
     format: "esm",
     splitting: true,
     minify,
+    define: {
+      SEPARATOR_WORKER_FILE: JSON.stringify(workerFile),
+    },
     plugins: [ortShimPlugin],
   });
   if (!appBuild.success) {
     for (const log of appBuild.logs) console.error(log);
     throw new Error("App bundle build failed");
-  }
-
-  const workerBuild = await Bun.build({
-    entrypoints: [path.join(rootDir, "src/separator-worker.ts")],
-    outdir: distDir,
-    naming: "separator-worker.js",
-    target: "browser",
-    format: "esm",
-    minify,
-    plugins: [ortShimPlugin],
-  });
-  if (!workerBuild.success) {
-    for (const log of workerBuild.logs) console.error(log);
-    throw new Error("Separator worker build failed");
   }
 
   await cp(path.join(rootDir, "public"), distDir, { recursive: true });

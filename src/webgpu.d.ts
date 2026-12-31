@@ -98,3 +98,4 @@ declare const GPUBufferUsage: {
 declare const GPUMapMode: {
   readonly READ: number;
 };
+declare const SEPARATOR_WORKER_FILE: string | undefined;

@@ -329,9 +329,20 @@ export function buildFoldedGpuWeights(
     }
   }
 
-  // Stem is first 4D pair ([48,4,1,1]), Head is last 4D pair ([4,48,1,1])
+  // Stem is first 4D pair ([baseCh,4,1,1]), Head is last 4D pair ([4,baseCh,1,1])
   const stem = pairs4d[0];
   const head = pairs4d[pairs4d.length - 1];
+  if (
+    !stem ||
+    !head ||
+    stem.w.dims[0] !== cfg.baseCh ||
+    head.w.dims[1] !== cfg.baseCh ||
+    matmuls[0]?.dims[0] !== cfg.dimF
+  ) {
+    throw new Error(
+      `UMDX model shape mismatch (expected baseCh=${cfg.baseCh}, dimF=${cfg.dimF}; got baseCh=${stem?.w.dims[0]}, dimF=${matmuls[0]?.dims[0]})`,
+    );
+  }
   const inner4d = pairs4d.slice(1, pairs4d.length - 1); // 43 ops: enc(3+1)*5 + bot(3) + dec(1+3)*5
 
   const downW: Uint32Array[] = [],
